@@ -3,8 +3,11 @@
 Run it with its own interpreter, because `rknn-toolkit2` publishes wheels for cp310–cp312 and this
 repo runs on 3.13:
 
-    uv run --isolated --python 3.12 --with rknn-toolkit2 --with pillow \
-        scripts/to_rknn.py runs/detect/duck-v1/weights/best.onnx
+    uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow \
+        --with onnxruntime --with "setuptools<81" --with "onnx==1.16.1" \
+        scripts/to_rknn.py runs/detect/duck-v2/weights/best.onnx
+
+Linux only (the toolkit's wheels are manylinux). On a Mac, in a container — see docs/pipeline.md.
 
 **Quantisation is the step where a detector that worked on a laptop stops working**, so this does
 three things rather than one: builds the INT8 model, runs it on the toolkit's simulator, and reports
@@ -14,6 +17,14 @@ nothing is the failure worth catching here, on a desk, rather than on a robot.
 The calibration images are letterboxed to the model's own input size and drawn from real sessions —
 quantisation ranges come from what the camera actually produces, not from a resize of something
 else.
+
+**The boxes are quantised as fractions of the input, not pixels.** YOLO's head is one `[1, 5, N]`
+tensor — cx, cy, w, h, score — and INT8 gives a tensor one scale. In pixels the box rows reach
+~450, a step is ~1.8, and every score under ~0.9 rounds to zero: duck-v2 in pixels kept 2 of the 25
+held-out ducks its float model found. So a copy of the ONNX with one `Mul` on the output (box rows
+÷ 320, score × 1) is what gets quantised, and boxes and scores then share a 0..~1.4 range. The
+robot's decoder (`duck-detect`, `box_unit`) tells the two apart by the data and scales back; the
+`.onnx` pushed beside the `.rknn` stays in pixels, for ultralytics here and the CPU fallback there.
 """
 
 from __future__ import annotations
@@ -69,8 +80,52 @@ def calibration_set(frames: list[Path], directory: Path, count: int) -> Path:
 Box = tuple[float, float, float, float]
 
 
+def normalised(onnx_path: Path, out: Path) -> Path:
+    """A copy of the model whose box rows are fractions of the input (see the module docstring).
+
+    **No node is added: one constant is rescaled.** YOLO11's head ends `Concat(Mul(boxes, strides),
+    Sigmoid(scores))`, where `strides` is a `(1, N)` constant of 8, 16 and 32 that turns grid units
+    into pixels. Dividing it by the input side makes the same `Mul` produce fractions. Appending a
+    `Mul` after the output instead built, and then broke the toolkit's simulator, which fed one of
+    the model's own biases with garbage — so the graph's shape is left exactly as exported.
+    """
+    import numpy as np
+    import onnx
+    from onnx import numpy_helper
+
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    producer = {name: node for node in graph.node for name in node.output}
+    final = producer[graph.output[0].name]
+    boxes = producer.get(final.input[0]) if final.op_type == "Concat" else None
+    strides = None
+    if boxes is not None and boxes.op_type == "Mul":
+        strides = next(
+            (
+                producer[name]
+                for name in boxes.input
+                if producer.get(name, None) is not None and producer[name].op_type == "Constant"
+            ),
+            None,
+        )
+    if strides is None:
+        raise SystemExit(
+            "the head does not end Concat(Mul(boxes, strides), scores) — a different export; "
+            "the box rows cannot be normalised here"
+        )
+    users = sum(strides.output[0] in node.input for node in graph.node)
+    if users != 1:
+        raise SystemExit(f"the stride constant has {users} users; rescaling it would change them")
+    value = next(attr for attr in strides.attribute if attr.name == "value")
+    array = numpy_helper.to_array(value.t).astype(np.float32) / INPUT
+    value.t.CopyFrom(numpy_helper.from_array(array, value.t.name))
+    onnx.save(model, str(out))
+    return out
+
+
 def decode(output, threshold: float = 0.35) -> list[tuple[float, Box]]:
-    """YOLO11's single-class head: `(1, 5, N)` of cx, cy, w, h, score — in input pixels.
+    """YOLO11's single-class head: `(1, 5, N)` of cx, cy, w, h, score — boxes in input pixels, or
+    in fractions of the input, told apart the way the robot's `box_unit` does.
 
     Written here as well as in the robot's own code, because this is what says whether the quantised
     model still sees anything: a conversion that runs and finds nothing looks identical to one that
@@ -78,7 +133,9 @@ def decode(output, threshold: float = 0.35) -> list[tuple[float, Box]]:
     """
     import numpy as np
 
-    array = np.array(output).reshape(5, -1)
+    array = np.array(output, dtype=np.float32).reshape(5, -1).copy()
+    if array[0].max() <= 4.0:  # fractions: anchor centres never pass ~1, pixels reach ~316
+        array[:4] *= INPUT
     boxes = []
     for index in range(array.shape[1]):
         score = float(array[4, index])
@@ -98,22 +155,6 @@ def decode(output, threshold: float = 0.35) -> list[tuple[float, Box]]:
     return kept
 
 
-def with_a_duck(reviewed: Path, raw: Path) -> Path | None:
-    """A frame the corrections say contains a duck, newest session first.
-
-    The point of the check is to distinguish "quantisation broke it" from "there was nothing there",
-    and only the reviewed labels know which frames have something in them.
-    """
-    for session in sorted(reviewed.glob("*"), reverse=True):
-        for label in sorted(session.glob("frame_*.txt")):
-            if not label.read_text().strip():
-                continue
-            frame = raw / session.name / f"{label.stem}.jpg"
-            if frame.exists():
-                return frame
-    return None
-
-
 def iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     x0, y0 = max(a[0], b[0]), max(a[1], b[1])
     x1, y1 = min(a[2], b[2]), min(a[3], b[3])
@@ -121,16 +162,6 @@ def iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])  # noqa: E731
     union = area(a) + area(b) - overlap
     return overlap / union if union > 0 else 0.0
-
-
-def float_inference(onnx: Path, image) -> list:
-    """The unquantised model on the same frame, as the control."""
-    import numpy as np
-    import onnxruntime
-
-    session = onnxruntime.InferenceSession(str(onnx), providers=["CPUExecutionProvider"])
-    batch = np.transpose(image.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
-    return decode(session.run(None, {session.get_inputs()[0].name: batch})[0])
 
 
 def main() -> None:
@@ -143,7 +174,7 @@ def main() -> None:
         "--check",
         type=Path,
         default=None,
-        help="a frame with a duck in it; by default one the reviewed labels say has one",
+        help="one frame with a duck in it; by default every boxed frame of the newest session",
     )
     parser.add_argument("--reviewed", type=Path, default=Path("datasets/reviewed"))
     args = parser.parse_args()
@@ -161,9 +192,11 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as work:
         listing = calibration_set(frames, Path(work), args.calibration)
 
+        npu_onnx = normalised(args.onnx, Path(work) / "normalised.onnx")
+
         rknn = RKNN(verbose=False)
         rknn.config(mean_values=MEAN, std_values=STD, target_platform=TARGET)
-        if rknn.load_onnx(model=str(args.onnx)) != 0:
+        if rknn.load_onnx(model=str(npu_onnx)) != 0:
             raise SystemExit("could not load the onnx")
         print(f"building int8 for {TARGET} …")
         if rknn.build(do_quantization=True, dataset=str(listing)) != 0:
@@ -176,60 +209,68 @@ def main() -> None:
         if rknn.init_runtime() != 0:
             print("no simulator runtime; skipping the check", file=sys.stderr)
             return
-        check = args.check or with_a_duck(args.reviewed, args.raw)
-        if check is None:
+        frames_to_check = checked_frames(args)
+        if not frames_to_check:
             print("no reviewed frame with a box to check against; skipping", file=sys.stderr)
             rknn.release()
             return
 
         import numpy as np
+        import onnxruntime
 
-        # An array, not a PIL image: the simulator refuses anything else, and says so in a line
-        # that does not mention what it wanted.
-        image = np.asarray(letterbox(Image.open(check).convert("RGB")), dtype=np.uint8)
-        quantised = decode(rknn.inference(inputs=[image], data_format="nhwc")[0])
+        # **Every boxed frame of a session, not one.** One frame said "0 of 2 kept" about a model
+        # that was fine elsewhere, and "2 of 2" about one that kept 2 ducks in 49. The float model
+        # is the control: what matters is whether the ducks it finds survive quantisation.
+        session = onnxruntime.InferenceSession(str(args.onnx), providers=["CPUExecutionProvider"])
+        found, kept, int8_scores = 0, 0, []
+        for frame in frames_to_check:
+            # An array, not a PIL image: the simulator refuses anything else.
+            image = np.asarray(letterbox(Image.open(frame).convert("RGB")), dtype=np.uint8)
+            quantised = decode(rknn.inference(inputs=[image[None]], data_format="nhwc")[0])
+            batch = np.transpose(image.astype(np.float32) / 255.0, (2, 0, 1))[None, ...]
+            float_boxes = decode(session.run(None, {session.get_inputs()[0].name: batch})[0])
+            found += len(float_boxes)
+            kept += matched(float_boxes, quantised)
+            int8_scores += [score for score, _ in quantised]
         rknn.release()
 
-        # **Both models, one frame.** On its own, "the quantised model found nothing" could equally
-        # mean the frame has no duck in it — and the first frame this picked by file size did not.
-        # The float model is the control.
-        float_boxes = float_inference(args.onnx, image)
-
-        print(f"\ncheck on {check.parent.name}/{check.name}, a frame a person boxed:")
-        print(f"  float onnx: {len(float_boxes)} box(es) after nms")
-        print(f"  int8 rknn : {len(quantised)} box(es) after nms")
-
-        # **Matched as sets, not best against best.** Two ducks in a frame come back in a different
-        # order from the two models, because int8 scores land on their own scale — comparing the
-        # top-scoring box of each said "8% overlap" about two boxes that were each correct, on
-        # different ducks. What matters is whether every duck the float model finds is still found.
-        matched, ious = 0, []
-        remaining = list(quantised)
-        for _, box in float_boxes:
-            best, overlap = None, 0.0
-            for index, (_, other) in enumerate(remaining):
-                score = iou(box, other)
-                if score > overlap:
-                    best, overlap = index, score
-            if best is not None and overlap >= 0.5:
-                matched += 1
-                ious.append(overlap)
-                remaining.pop(best)
-        if float_boxes:
-            mean_iou = sum(ious) / len(ious) if ious else 0.0
-            print(f"  {matched} of {len(float_boxes)} kept, mean overlap {mean_iou:.0%}")
-        if float_boxes and matched < len(float_boxes):
-            print(
-                "\nQuantisation lost a detection. More calibration frames, or a hybrid build that\n"
-                "leaves the detection head in float, are the two things to try."
+        where = frames_to_check[0].parent.name
+        print(f"\ncheck on {len(frames_to_check)} boxed frames of {where}:")
+        print(f"  float onnx found {found} duck(s); int8 rknn kept {kept} of them")
+        if int8_scores:
+            print(f"  int8 scores {min(int8_scores):.2f}..{max(int8_scores):.2f}")
+        if found and kept < 0.9 * found:
+            raise SystemExit(
+                f"\nquantisation lost {found - kept} of {found} detections — do not ship this .rknn"
             )
-        float_scores = [f"{score:.2f}" for score, _ in float_boxes[:3]]
-        int8_scores = [f"{score:.2f}" for score, _ in quantised[:3]]
-        print(f"  scores: float {float_scores}  int8 {int8_scores}")
-        print(
-            "  the int8 output tensor carries its own scale, so a confidence threshold has to be\n"
-            "  set against this model rather than inherited from the float one."
-        )
+
+
+def checked_frames(args) -> list[Path]:
+    """The boxed frames of one reviewed session: the one named by --check, else the newest."""
+    if args.check is not None:
+        return [args.check]
+    for session in sorted(args.reviewed.glob("*"), reverse=True):
+        frames = [
+            args.raw / session.name / f"{label.stem}.jpg"
+            for label in sorted(session.glob("frame_*.txt"))
+            if label.read_text().strip()
+        ]
+        frames = [frame for frame in frames if frame.exists()]
+        if frames:
+            return frames
+    return []
+
+
+def matched(float_boxes: list, quantised: list) -> int:
+    """How many float detections have an int8 one over them, matched as sets rather than best
+    against best: two ducks come back in a different order from the two models."""
+    remaining, count = list(quantised), 0
+    for _, box in float_boxes:
+        overlaps = [iou(box, other) for _, other in remaining]
+        if overlaps and max(overlaps) >= 0.5:
+            remaining.pop(overlaps.index(max(overlaps)))
+            count += 1
+    return count
 
 
 if __name__ == "__main__":
