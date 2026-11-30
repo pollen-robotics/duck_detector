@@ -13,14 +13,19 @@ A detector that finds Microducks in a Microduck's camera, for the robot's NPU. O
 ```bash
 uv sync --all-extras     # the extras are not additive; always sync them all
 hf auth login            # once, for the Hub
+duckctl setup-code add   # once per robot: its setup code (QR label, or `robotctl system setup-code`)
 ```
+
+Since daemon 0.19 a robot's camera is reachable from the LAN only through its authenticated
+gateway, so `capture` and `watch` need the robot's setup code, read from where `duckctl` keeps it.
+`duckctl open` working is the quick check that this laptop holds the right one.
 
 ## The whole sequence
 
 ```bash
 # 1. capture a session from a duck on the same network (nothing is stopped or installed on it)
 uv run capture --host 192.168.10.124 --tag kitchen-afternoon --seconds 120 --push
-#    (no --host: it asks `duckctl ip` over Bluetooth)
+#    (no --host: it asks `duckctl ip` over Bluetooth; --robot <name> if you hold several codes)
 
 # 2. correct the pre-labels in Label Studio, Ctrl-C when done; the labels go to the Hub
 uv run review datasets/raw/<session> --push
@@ -35,20 +40,27 @@ uv run watch runs/detect/duck --host 192.168.10.124    # boxes on the live strea
 uv run watch runs/detect/duck --session               # offline: the held-out session, a sheet, P/R
 
 # 5. quantise for the NPU, then push everything under one tag
-uv run --isolated --python 3.12 --with rknn-toolkit2 --with pillow --with onnxruntime \
+uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow --with onnxruntime \
     --with "setuptools<81" --with "onnx==1.16.1" scripts/to_rknn.py runs/detect/duck/weights/best.onnx
-uv run model push runs/detect/duck                     # tagged "duck" on the Hub; main points at it
+uv run model push runs/detect/duck --tag v2            # needs both .onnx and .rknn
 
-# 6. fetch the current detector for the robot's release build
-uv run model pull                     # weights/duck_detect.{pt,onnx,rknn}
+# 6. on the robot: install the newest version tag, which restarts mediad onto it
+robotctl duck-detector check
+sudo robotctl duck-detector update                     # or --version v2
 ```
+
+**Tag with a version number** (`v2`, `v3`, …). A robot installs the newest tag that reads as a
+version and skips anything else, so `duck-v2` would never be picked up unless named. `main`
+follows the last push but robots don't read it. A fresh board is seeded from the pin in
+microduck's `Cargo.toml` (`[workspace.metadata.detector]`), so bump that too when new boards should
+ship with the new model.
 
 ## The short version of each step
 
-- **capture** opens the same LAN WebRTC session `duckctl open` does and asks the robot for
-  `media.stream`; the robot dials a WebSocket on the laptop and pushes upright JPEG frames. Use
-  `--advertise <ip>` if the laptop guesses its own address wrong. A console open on the robot makes
-  it busy. Many short tagged sessions beat one long one; capture rooms with no duck too.
+- **capture** opens the same LAN WebRTC session `duckctl open` does, through the robot's
+  authenticated gateway (port 9443, with the setup code), and asks the robot for `media.stream`; the robot dials a WebSocket on the laptop and pushes upright JPEG frames. Use
+  `--advertise <ip>` if the laptop guesses its own address wrong; `--direct` for a robot older than
+  daemon 0.19. A console open on the robot makes it busy. Many short tagged sessions beat one long one; capture rooms with no duck too.
 - **review** triages, pre-labels with Grounding DINO, and opens Label Studio with the boxes drawn.
   `1` selects the label, `Ctrl+Enter` submits and advances, `Delete` removes a box. Submit empty
   frames empty.
