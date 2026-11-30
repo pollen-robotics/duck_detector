@@ -223,7 +223,13 @@ async def live(args: argparse.Namespace, detector: Detector) -> None:
     if not args.no_open:
         webbrowser.open(url)
     try:
-        async with robot.Lane(host, port=args.signalling_port) as lane:
+        async with await robot.lane_for(
+            host,
+            robot=args.robot,
+            direct=args.direct,
+            signalling_port=args.signalling_port,
+            gateway_port=args.gateway_port,
+        ) as lane:
             duck = lane.producer
             print(
                 f"== {duck.name} ({duck.release or 'release unknown'}) at {host}", file=sys.stderr
@@ -381,7 +387,7 @@ def main() -> None:
         help="offline, on this datasets/raw/<session>; alone, the run's held-out session",
     )
     parser.add_argument("--host", help="the robot's address; default: what `duckctl ip` finds")
-    parser.add_argument("--signalling-port", type=int, default=robot.SIGNALLING_PORT)
+    robot.add_arguments(parser)
     parser.add_argument("--hz", type=float, default=5.0, help="frames per second from the robot")
     parser.add_argument("--longest", type=int, default=640, help="longest side asked of the robot")
     parser.add_argument("--quality", type=int, default=80)

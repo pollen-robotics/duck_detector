@@ -15,9 +15,10 @@ drive the robot, which is `mediad`'s documented stance and why `--host` is an ad
 login. The robot also streams its video track to any peer; it is drained and discarded here, since
 the frames a capture wants come the other way (`capture.py`).
 
-The rendezvous path — the same handshake relayed through a Hugging Face Space — exists in the robot
-repo and worked for the control lane, but media across the internet does not yet, so this tool is
-LAN only on purpose.
+**Since daemon 0.19 the signalling port is the robot's loopback.** The LAN reaches it only through
+`duck-gateway` on 9443, which wants the robot's setup code proven first; `gateway.py` runs a bridge
+on this laptop's loopback that does that, and this class connects to the bridge instead of the
+robot (`code=`). `--direct` is the old way, for a robot older than that.
 
 **One consumer at a time.** `mediad` refuses a second session, so a console open on the robot
 (`duckctl open`) makes it busy, and vice versa.
@@ -33,6 +34,8 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any
+
+from duck_detector import gateway
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +135,44 @@ def find_host(host: str | None) -> str:
     return address
 
 
+async def lane_for(
+    host: str,
+    *,
+    robot: str | None = None,
+    direct: bool = False,
+    signalling_port: int = SIGNALLING_PORT,
+    gateway_port: int = gateway.GATEWAY_PORT,
+) -> Lane:
+    """The lane to this robot: through its gateway with the setup code it accepts, or `direct`.
+
+    `robot` names the code (as `duckctl setup-code` filed it); without it each code held is tried,
+    because an address does not say which robot is at it. Unopened: `async with` it.
+    """
+    if direct:
+        return Lane(host, port=signalling_port)
+    try:
+        code = await gateway.pick(host, gateway.candidates(robot), port=gateway_port)
+    except gateway.GatewayError as e:
+        raise RobotError(str(e)) from None
+    return Lane(host, code=code, gateway_port=gateway_port)
+
+
+def add_arguments(parser) -> None:
+    """`--robot`, `--direct` and the two ports, the same on every command that opens a lane."""
+    parser.add_argument(
+        "--robot", help="whose setup code, by the name duckctl filed it under; default: try each"
+    )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="mediad's signalling straight on the LAN, for a robot older than daemon 0.19",
+    )
+    parser.add_argument("--gateway-port", type=int, default=gateway.GATEWAY_PORT)
+    parser.add_argument(
+        "--signalling-port", type=int, default=SIGNALLING_PORT, help="with --direct: mediad's port"
+    )
+
+
 class Lane:
     """One session with one duck: JSON-RPC over its `control` datachannel.
 
@@ -140,10 +181,22 @@ class Lane:
     which the robot will answer a call.
     """
 
-    def __init__(self, host: str, *, port: int = SIGNALLING_PORT, timeout: float = 30.0):
+    def __init__(
+        self,
+        host: str,
+        *,
+        port: int = SIGNALLING_PORT,
+        timeout: float = 30.0,
+        code: gateway.SetupCode | None = None,
+        gateway_port: int = gateway.GATEWAY_PORT,
+    ):
         self.host = host
         self.port = port
         self.timeout = timeout
+        # With a code, signalling goes through `duck-gateway` by way of a loopback bridge.
+        self.code = code
+        self.gateway_port = gateway_port
+        self._bridge: gateway.Bridge | None = None
         self.producer: Producer | None = None
         self.session_id: str | None = None
         self._ws = None
@@ -160,6 +213,8 @@ class Lane:
 
     @property
     def url(self) -> str:
+        if self._bridge is not None:
+            return f"ws://127.0.0.1:{self._bridge.port}"
         return f"ws://{self.host}:{self.port}"
 
     # ── lifecycle ────────────────────────────────────────────────────────────
@@ -172,14 +227,25 @@ class Lane:
         loop = asyncio.get_running_loop()
         self._channel_open = loop.create_future()
         try:
-            self._ws = await asyncio.wait_for(connect(self.url), CONNECT_TIMEOUT)
-        except (OSError, TimeoutError) as e:
-            raise RobotError(
-                f"nothing answers at {self.url}: {e}. That is mediad's signalling port — is the "
-                "robot on, and on this network? `duckctl ip` says where it is."
-            ) from None
-
-        try:
+            if self.code is not None:
+                self._bridge = await gateway.Bridge(
+                    self.host, self.code, port=self.gateway_port
+                ).__aenter__()
+            try:
+                self._ws = await asyncio.wait_for(connect(self.url), CONNECT_TIMEOUT)
+            except (OSError, TimeoutError) as e:
+                if self._bridge is not None:
+                    raise RobotError(
+                        f"the gateway at {self.host}:{self.gateway_port} accepted the setup code "
+                        f"and the signalling behind it did not answer: {e}. "
+                        "`journalctl -u mediad -u duck-gateway -b` on the robot."
+                    ) from None
+                raise RobotError(
+                    f"nothing answers at {self.url}: {e}. That is mediad's signalling port, on "
+                    "the LAN only before daemon 0.19 — drop --direct for a newer robot."
+                ) from None
+            except Exception as e:  # noqa: BLE001 - a 403/EOF from websockets mid-upgrade
+                raise RobotError(f"the signalling handshake at {self.url} failed: {e}") from None
             welcome = await self._expect("welcome")
             logger.info("welcome: peer %s", (welcome.get("peerId") or "?")[:8])
             await self._send({"type": "list"})
@@ -242,6 +308,9 @@ class Lane:
         if self._ws is not None:
             await self._ws.close()
             self._ws = None
+        if self._bridge is not None:
+            await self._bridge.__aexit__(None, None, None)
+            self._bridge = None
         self._abandon("the lane was closed")
 
     async def __aenter__(self) -> Lane:

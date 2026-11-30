@@ -13,12 +13,13 @@ laptop and pushes JPEG frames down it, upright, at the rate asked for, straight 
 already feeds the console's video and the robot's own duck detector. So the dataset is captured
 through exactly what a model will be handed at inference, by construction.
 
-    laptop ──ws://robot:8443, datachannel: media.stream {url: "ws://laptop:8765/frames"}──► robot
-    robot  ═══════════════ JPEG frames, LAN, direct ═══════════════════════════════════► laptop
+    laptop ──gateway :9443 → signalling; datachannel: media.stream {url: ws://laptop:8765}──► robot
+    robot  ═══════════════ JPEG frames, LAN, direct ═════════════════════════════════► laptop
 
-Everything stays on the LAN (`robot.py`). `--host` is the robot's address, or `duckctl ip` finds it
-over Bluetooth when it is left out; `--advertise` is the laptop's address as the robot should dial
-it, when the guess is wrong.
+Everything stays on the LAN (`robot.py`), with the signalling through the robot's authenticated
+gateway (`gateway.py`) and so the setup code `duckctl setup-code add` stored. `--host` is the
+robot's address, or `duckctl ip` finds it over Bluetooth when it is left out; `--advertise` is the
+laptop's address as the robot should dial it, when the guess is wrong.
 
 **Sessions are the unit, not frames.** Two frames half a second apart are the same picture for
 training purposes, so a split that mixes them across train and val reports a score the model has
@@ -308,7 +309,13 @@ async def run(args: argparse.Namespace, lane: robot.Lane, out: dict) -> Path:
 
 async def session(args: argparse.Namespace, out: dict) -> None:
     host = robot.find_host(args.host)
-    async with robot.Lane(host, port=args.signalling_port) as lane:
+    async with await robot.lane_for(
+        host,
+        robot=args.robot,
+        direct=args.direct,
+        signalling_port=args.signalling_port,
+        gateway_port=args.gateway_port,
+    ) as lane:
         duck = lane.producer
         print(f"== {duck.name} ({duck.release or 'release unknown'}) at {host}", file=sys.stderr)
         if args.dry_run:
@@ -341,9 +348,7 @@ def main() -> None:
         help="what makes this session different: the room, the light, what is in front of it",
     )
     parser.add_argument("--host", help="the robot's address; default: what `duckctl ip` finds")
-    parser.add_argument(
-        "--signalling-port", type=int, default=robot.SIGNALLING_PORT, help="mediad's `--port`"
-    )
+    robot.add_arguments(parser)
     parser.add_argument("--seconds", type=int, default=60, help="0 to run until Ctrl-C")
     parser.add_argument("--hz", type=float, default=2.0, help="frames per second (0.2 to 15)")
     parser.add_argument("--longest", type=int, default=DEFAULT_LONGEST, help="longest side, px")
