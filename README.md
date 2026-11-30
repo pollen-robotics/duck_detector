@@ -42,14 +42,14 @@ uv run watch runs/detect/duck --session               # offline: the held-out se
 # 5. quantise for the NPU, then push everything under one tag
 uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow --with onnxruntime \
     --with "setuptools<81" --with "onnx==1.16.1" scripts/to_rknn.py runs/detect/duck/weights/best.onnx
-uv run model push runs/detect/duck --tag v2            # needs both .onnx and .rknn
+uv run model push runs/detect/duck --tag v4            # the next free version; needs .onnx and .rknn
 
 # 6. on the robot: install the newest version tag, which restarts mediad onto it
 robotctl duck-detector check
-sudo robotctl duck-detector update                     # or --version v2
+sudo robotctl duck-detector update                     # or --version v4
 ```
 
-**Tag with a version number** (`v2`, `v3`, …). A robot installs the newest tag that reads as a
+**Tag with the next version number** (`v3` is current; `v2` is a September model in pixel boxes). A robot installs the newest tag that reads as a
 version and skips anything else, so `duck-v2` would never be picked up unless named. `main`
 follows the last push but robots don't read it. A fresh board is seeded from the pin in
 microduck's `Cargo.toml` (`[workspace.metadata.detector]`), so bump that too when new boards should

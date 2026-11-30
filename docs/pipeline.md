@@ -253,7 +253,8 @@ divides the head's stride constant by 320 before quantising (no node added; a no
 the output broke the simulator), and the same model then keeps 27 of 30. The robot's decoder
 (`duck-detect`, `box_unit`) tells the units apart from the data, so it reads either — **from the
 daemon release that carries that change**. An older daemon reads the fractions as pixels and draws
-every duck in the top-left corner, which is why duck-v2 went up as `duck-v2`, not `v2`, until then.
+every duck in the top-left corner. The run is on the Hub as `duck-v2` and as **`v3`**, which
+microduck's seed pin names; `v2` was already a September model, quantised in pixels.
 
 The check runs both models on every boxed frame of the newest reviewed session and fails the
 script if INT8 keeps fewer than 90% of the float model's detections.
