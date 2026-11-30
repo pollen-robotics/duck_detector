@@ -73,6 +73,24 @@ ship with the new model.
 - **to_rknn.py** quantises against real frames and checks the INT8 model still sees a duck; its odd
   `uv run` line is what `rknn-toolkit2` requires.
 
+## A person detector, through the same pipeline
+
+COCO's `yolo11n` already finds people, so there is no training: `scripts/person_onnx.py` keeps
+only the person channel of the head and exports it like `train --export` would, into
+`runs/detect/person`. The output is the duck model's `[1, 5, N]`, so everything after it is the
+duck path unchanged:
+
+```bash
+uv run python scripts/person_onnx.py                         # runs/detect/person/weights/best.onnx
+uv run watch runs/detect/person --host 192.168.10.124        # live; --session for a sheet
+# to_rknn.py as in step 5, on runs/detect/person/weights/best.onnx
+```
+
+`watch` labels boxes with the model's own class name. It gives no score for a person model,
+because the corrections are of ducks. **It calls distant ducks "person"** (0.35–0.66). A duck
+close to the camera is not, so filter people against the duck detector or fine-tune if that
+matters.
+
 ## Hub commands
 
 ```bash

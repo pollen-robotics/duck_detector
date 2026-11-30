@@ -74,6 +74,10 @@ class Detector:
         except ImportError as error:  # pragma: no cover - depends on how the venv was synced
             raise SystemExit(missing("ultralytics")) from error
         self.model = YOLO(str(weights), task="detect")
+        # What the boxes are called comes from the model, not from here: the same tool watches the
+        # duck detector and anything else exported the same way (`scripts/person_onnx.py`). One
+        # class per model, so the first name is the name.
+        self.label = str(self.model.names[0]) if self.model.names else "object"
         self.conf = conf
         self.imgsz = imgsz
         # ONNX on the CPU: onnxruntime's CUDA provider hits the same broken cuDNN the README
@@ -113,7 +117,7 @@ class Viewer:
     """The newest annotated frame, served as MJPEG to whoever is looking."""
 
     PAGE = (
-        b"<!doctype html><title>duck watch</title>"
+        b"<!doctype html><title>watch</title>"
         b"<body style='margin:0;background:#111;display:grid;place-items:center;height:100vh'>"
         b"<img src='/stream' style='max-height:100vh;max-width:100vw'></body>"
     )
@@ -198,7 +202,7 @@ class Live:
                 boxes = await asyncio.to_thread(self.detector.boxes, image)
                 self.seen += 1
                 self.detections += len(boxes)
-                note = f"{len(boxes)} duck(s)   {self.seen}/{self.frames} frames"
+                note = f"{len(boxes)} {self.detector.label}(s)   {self.seen}/{self.frames} frames"
                 out = io.BytesIO()
                 draw(image, boxes, note).save(out, format="JPEG", quality=80)
                 self.viewer.publish(out.getvalue())
@@ -331,9 +335,11 @@ def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
         print(f"   {index + 1}/{len(frames)}", file=sys.stderr, end="\r")
     print(file=sys.stderr)
 
-    out = PREDICTED / session.name
+    # A duck model's sheet keeps its old place; any other model's goes beside it, not over it.
+    suffix = "" if detector.label == "duck" else f"-{detector.label}"
+    out = PREDICTED / f"{session.name}{suffix}"
     out.mkdir(parents=True, exist_ok=True)
-    rows = [(f, [(box, s, "duck") for box, s in predictions[f.name]]) for f in frames]
+    rows = [(f, [(box, s, detector.label) for box, s in predictions[f.name]]) for f in frames]
     sheet(rows, out / "sheet.png", columns=columns)
     (out / "predictions.json").write_text(
         json.dumps(
@@ -354,8 +360,12 @@ def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
     )
     total = sum(map(len, predictions.values()))
     print(f"== {len(frames)} frames, {total} boxes → {out / 'sheet.png'}")
-    numbers = score(session, predictions)
-    if numbers is None:
+    # The corrections are duck boxes: scoring another class against them would read as a model
+    # that misses every duck and invents everything it finds.
+    numbers = score(session, predictions) if detector.label == "duck" else None
+    if detector.label != "duck":
+        print(f"   the corrections are of ducks, so a {detector.label} model gets no score")
+    elif numbers is None:
         print("   no corrections for this session, so no score — the sheet is the review")
     else:
         print(

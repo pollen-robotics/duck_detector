@@ -38,7 +38,9 @@ DATASETS = Path("datasets")
 KINDS = ("raw", "labelled", "reviewed")
 
 WEIGHTS = Path("weights")
-# The names on the Hub, and what `deploy/robotd.toml` on the robot calls them.
+# The names on the Hub, and what the robot downloads: `<stem>.rknn` and `<stem>.onnx`. The robot
+# derives the stem from the detector's name (`duck` → `duck_detect`), so another detector pushed
+# from here (`scripts/person_onnx.py`) passes `--stem person_detect` with its own `--repo`.
 MODEL_STEM = "duck_detect"
 MODEL_FILES = ("best.pt", "best.onnx", "best.rknn")
 RUN_FILES = ("summary.json", "build.json", "results.csv", "args.yaml")
@@ -246,6 +248,7 @@ def push_model(
     tag: str | None = None,
     repo: str = MODEL_REPO,
     private: bool = True,
+    stem: str = MODEL_STEM,
 ) -> str:
     """Upload a training run's weights under the fixed names, and tag the commit after the run.
 
@@ -275,7 +278,7 @@ def push_model(
     ensure_repo(repo, "model", private=private)
 
     operations = [
-        CommitOperationAdd(path_in_repo=f"{MODEL_STEM}{path.suffix}", path_or_fileobj=str(path))
+        CommitOperationAdd(path_in_repo=f"{stem}{path.suffix}", path_or_fileobj=str(path))
         for path in found
     ]
     for name in RUN_FILES:
@@ -288,11 +291,14 @@ def push_model(
     summary = (
         json.loads((run / "summary.json").read_text()) if (run / "summary.json").exists() else {}
     )
-    operations.append(
-        CommitOperationAdd(
-            path_in_repo="README.md", path_or_fileobj=model_card(tag, summary, found).encode()
-        )
+    # A run that brings its own card keeps it: the generated one describes a duck detector trained
+    # on this dataset, which is the wrong page for a model that was not (`scripts/person_onnx.py`).
+    card = (
+        (run / "README.md").read_text()
+        if (run / "README.md").exists()
+        else model_card(tag, summary, found)
     )
+    operations.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card.encode()))
     message = f"{tag}: {', '.join(p.name for p in found)}"
     print(f"== pushing {message}", file=sys.stderr)
     hf = api()
@@ -317,14 +323,15 @@ def pull_model(
     revision: str | None = None,
     repo: str = MODEL_REPO,
     into: Path = WEIGHTS,
+    stem: str = MODEL_STEM,
 ) -> list[Path]:
     """The current detector (or a tagged one) into `weights/`, every format the Hub has."""
     from huggingface_hub import hf_hub_download, list_repo_files
 
     into.mkdir(parents=True, exist_ok=True)
-    names = [f for f in list_repo_files(repo, revision=revision) if f.startswith(f"{MODEL_STEM}.")]
+    names = [f for f in list_repo_files(repo, revision=revision) if f.startswith(f"{stem}.")]
     if not names:
-        raise SystemExit(f"nothing called {MODEL_STEM}.* in {repo}@{revision or 'main'}")
+        raise SystemExit(f"nothing called {stem}.* in {repo}@{revision or 'main'}")
     paths = [
         Path(hf_hub_download(repo, name, revision=revision, local_dir=str(into))) for name in names
     ]
