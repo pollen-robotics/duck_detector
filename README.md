@@ -1,12 +1,15 @@
 # duck detector
 
-A detector that finds Microducks in a Microduck's camera, for the robot's NPU. One class, `duck`,
-320×320, INT8 RKNN. Deployed by [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
+The detectors a Microduck runs on its NPU: one that finds other Microducks in its camera (one class,
+`duck`, trained here) and one that finds people (COCO's `person`, cut out of a pretrained model —
+[below](#a-person-detector-through-the-same-pipeline)). Both 320×320, INT8 RKNN, the same output
+layout, run by the same code in [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
 
 | | |
 |---|---|
 | dataset | [`pollen-robotics/microduck-duck-detector-dataset`](https://huggingface.co/datasets/pollen-robotics/microduck-duck-detector-dataset) |
-| model | [`pollen-robotics/microduck-duck-detector`](https://huggingface.co/pollen-robotics/microduck-duck-detector) |
+| duck model | [`pollen-robotics/microduck-duck-detector`](https://huggingface.co/pollen-robotics/microduck-duck-detector) |
+| person model | [`pollen-robotics/microduck-person-detector`](https://huggingface.co/pollen-robotics/microduck-person-detector) |
 
 ## Setup
 
@@ -45,9 +48,12 @@ uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow --wi
 uv run model push runs/detect/duck --tag v4            # the next free version; needs .onnx and .rknn
 
 # 6. on the robot: install the newest version tag, which restarts mediad onto it
-robotctl duck-detector check
-sudo robotctl duck-detector update                     # or --version v4
+robotctl detector check
+sudo robotctl detector update                          # or --version v4
 ```
+
+`robotctl detector` takes a name, `duck` when omitted. A daemon older than the one that knows the
+person detector calls it `robotctl duck-detector`, which newer ones still accept.
 
 **Tag with the next version number** (`v3` is current; `v2` is a September model in pixel boxes). A robot installs the newest tag that reads as a
 version and skips anything else, so `duck-v2` would never be picked up unless named. `main`
@@ -73,6 +79,44 @@ ship with the new model.
 - **to_rknn.py** quantises against real frames and checks the INT8 model still sees a duck; its odd
   `uv run` line is what `rknn-toolkit2` requires.
 
+## A person detector, through the same pipeline
+
+COCO's `yolo11n` already finds people, so there is no training: `scripts/person_onnx.py` keeps
+only the person channel of the head and exports it like `train --export` would, into
+`runs/detect/person`. The output is the duck model's `[1, 5, N]`, so everything after it is the
+duck path unchanged — `to_rknn.py`, `watch`, `model push`, and on the robot the same decoder:
+
+```bash
+# 1. cut and export; also writes runs/detect/person/README.md, the card `model push` sends
+uv run --with "onnxslim>=0.1.82" python scripts/person_onnx.py   # runs/detect/person/weights/best.{pt,onnx}
+
+# 2. look at it through a duck's eyes
+uv run watch runs/detect/person --host 192.168.10.124        # live; --session <dir> for a sheet
+
+# 3. quantise, as step 5 above, on runs/detect/person/weights/best.onnx
+
+# 4. publish under the person repo and its own file names
+uv run model push runs/detect/person --repo pollen-robotics/microduck-person-detector \
+    --stem person_detect --tag v1 --public
+
+# 5. on the robot: not installed with the daemon, so fetch it once
+sudo robotctl detector update person
+```
+
+Measured, `v1`: ~22 ms a look on the NPU, the same as the duck's; after INT8 it keeps 97% of the
+float model's people across the 1,181 frames in `datasets/raw`. The robot uses it to follow people
+(`[follow]` in microduck's config).
+
+- **`onnxslim` is not in the venv**, and without it ultralytics exports without simplifying and
+  says so only in a warning; hence the `--with` above.
+- **`watch` labels boxes with the model's own class name**, and writes a person model's sheet beside
+  the duck's (`…-person/`) rather than over it. It gives no precision/recall for a person model:
+  the corrections are of ducks.
+- **It calls distant ducks "person"** (0.35–0.66); a duck close to the camera it does not. On the
+  robot, `[follow]` runs the duck detector alongside it and drops a person box a duck box covers.
+  A fine-tune with ducks as negatives would fix it at the source.
+- **The weights are Ultralytics' YOLO11, AGPL-3.0**, and the Hub card says so.
+
 ## Hub commands
 
 ```bash
@@ -81,6 +125,10 @@ uv run dataset pull [session ...]
 uv run model push runs/detect/<name> [--tag <tag>]
 uv run model pull [--revision <tag>]
 ```
+
+Both take `--repo` and `--stem` (the file names on the Hub, `<stem>.rknn` and `.onnx`) for a model
+other than the duck's; they default to the duck's repo and `duck_detect`. A run with its own
+`README.md` pushes that as the model card instead of the generated one.
 
 ## More
 

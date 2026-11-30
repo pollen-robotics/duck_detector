@@ -96,29 +96,34 @@ def normalised(onnx_path: Path, out: Path) -> Path:
     model = onnx.load(str(onnx_path))
     graph = model.graph
     producer = {name: node for node in graph.node for name in node.output}
+    initializers = {tensor.name: tensor for tensor in graph.initializer}
     final = producer[graph.output[0].name]
     boxes = producer.get(final.input[0]) if final.op_type == "Concat" else None
-    strides = None
+
+    # The constant is a `Constant` node or a graph initializer depending on the onnxslim version
+    # that simplified the export (duck-v2 has the node; onnxslim 0.1.99 writes an initializer).
+    # Same tensor either way.
+    name, tensor = None, None
     if boxes is not None and boxes.op_type == "Mul":
-        strides = next(
-            (
-                producer[name]
-                for name in boxes.input
-                if producer.get(name, None) is not None and producer[name].op_type == "Constant"
-            ),
-            None,
-        )
-    if strides is None:
+        for candidate in boxes.input:
+            node = producer.get(candidate)
+            if node is not None and node.op_type == "Constant":
+                name = candidate
+                tensor = next(attr for attr in node.attribute if attr.name == "value").t
+                break
+            if candidate in initializers:
+                name, tensor = candidate, initializers[candidate]
+                break
+    if tensor is None:
         raise SystemExit(
             "the head does not end Concat(Mul(boxes, strides), scores) — a different export; "
             "the box rows cannot be normalised here"
         )
-    users = sum(strides.output[0] in node.input for node in graph.node)
+    users = sum(name in node.input for node in graph.node)
     if users != 1:
         raise SystemExit(f"the stride constant has {users} users; rescaling it would change them")
-    value = next(attr for attr in strides.attribute if attr.name == "value")
-    array = numpy_helper.to_array(value.t).astype(np.float32) / INPUT
-    value.t.CopyFrom(numpy_helper.from_array(array, value.t.name))
+    array = numpy_helper.to_array(tensor).astype(np.float32) / INPUT
+    tensor.CopyFrom(numpy_helper.from_array(array, tensor.name))
     onnx.save(model, str(out))
     return out
 
