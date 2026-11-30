@@ -42,15 +42,25 @@ uv run capture --tag kitchen-afternoon --seconds 120 --push
 
 **Nothing on the robot is stopped, and nothing is installed on it.** `mediad` holds the camera and
 keeps holding it. The tool opens the same session `duckctl open`'s page does — the robot's own
-WebRTC signalling server on port 8443, a `control` datachannel, JSON-RPC on it — and asks for
+WebRTC signalling server, a `control` datachannel, JSON-RPC on it — and asks for
 `media.stream`. The robot then dials a WebSocket the tool opens on the laptop and pushes JPEG
 frames down it, upright, at 2 Hz, straight off the tee that already feeds the console's video and
 the robot's own duck detector:
 
 ```
-laptop ──ws://robot:8443, datachannel: media.stream {url: "ws://laptop:8765/frames"}──► robot
+laptop ──gateway :9443 (Noise, setup code) → signalling, datachannel: media.stream {url: "ws://laptop:8765/frames"}──► robot
 robot  ═══════════════ JPEG frames, LAN, direct ═══════════════════════════════════► laptop
 ```
+
+**The signalling goes through `duck-gateway`.** Since daemon 0.19, `mediad` serves signalling on the
+robot's loopback only, and the LAN door is `duck-gateway` on 9443, which joins a peer to it only
+after a Noise handshake proving the robot's setup code (`microduck/duck-auth`). `gateway.py` speaks
+that handshake and runs a bridge on the laptop's loopback, so the WebRTC code is unchanged and
+connects to `127.0.0.1`. The code is read from duckctl's own file (`duckctl setup-code add` puts it
+there); with several held, each is tried until the robot accepts one, or `--robot <name>` picks it.
+The video and the datachannel then run on ICE straight to the robot, and `media.stream` is the
+robot dialling the laptop, so only the signalling is tunnelled. `--direct` is the old unauthenticated
+port 8443, for a robot older than that.
 
 Everything stays on the LAN. `--host` is the robot's address; without it the tool asks `duckctl ip`
 over Bluetooth. The robot has to be able to reach the laptop, and `--advertise <ip>` names the
@@ -158,7 +168,7 @@ threshold: the single box it missed cost more attention than the six it invented
 ```bash
 uv run dataset pull           # every session anyone has captured and corrected
 uv run dataset build          # or --smoke, for one session, plumbing only
-uv run train --export --push  # tagged with the run's name; main points at it
+uv run train --export --push  # tagged with the run's name; `model push --tag v<N>` for robots
 ```
 
 `dataset build` makes **one dataset out of every reviewed session** — all of them by default, or
@@ -213,16 +223,41 @@ problem below.
 ### export
 
 ```bash
-uv run --isolated --python 3.12 --with rknn-toolkit2 --with pillow --with onnxruntime \
+uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow --with onnxruntime \
     --with "setuptools<81" --with "onnx==1.16.1" scripts/to_rknn.py \
-    runs/detect/duck-v1/weights/best.onnx
-uv run model push runs/detect/duck-v1        # adds duck_detect.rknn under the same tag
+    runs/detect/duck-v2/weights/best.onnx
+uv run model push runs/detect/duck-v2 --tag v2   # .rknn and .onnx together, under a version tag
 ```
 
 Its own interpreter and its own pins, because `rknn-toolkit2` publishes wheels for cp310–cp312
 (this repo runs 3.13), still imports `pkg_resources` (gone in setuptools 84) and still calls
-`onnx.mapping` (gone after onnx 1.16). None of that is negotiable, so it is written down here
-rather than rediscovered.
+`onnx.mapping` (gone after onnx 1.16). **2.3.2, not the latest**: 2.5.0 crashes in its graph
+optimiser (`_p_seperate_conv_rs_split`, `IndexError`) on every model here, duck-v1 included.
+None of that is negotiable, so it is written down here rather than rediscovered.
+
+**Linux only.** The wheels are manylinux (x86_64, aarch64). On a Mac, in a container — Colima
+gives an aarch64 Linux VM, and the aarch64 wheels run in it:
+
+```bash
+brew install colima docker && colima start --arch aarch64 --cpu 4 --memory 6   # once
+docker run --rm -v "$PWD":/work -w /work -v duck-rknn-pip:/root/.cache/pip python:3.12-slim bash -c '
+  apt-get update -qq && apt-get install -y -qq libgl1 libglib2.0-0 >/dev/null
+  pip install -q "rknn-toolkit2==2.3.2" pillow onnxruntime "setuptools<81" "onnx==1.16.1"
+  python scripts/to_rknn.py runs/detect/duck-v2/weights/best.onnx'
+```
+
+**The `.rknn` carries its boxes as fractions of the input; the `.onnx` in pixels.** The head is one
+`[1, 5, N]` tensor and INT8 gives it one scale: in pixels the box rows reach ~450, a step is ~1.8,
+and every score under ~0.9 rounded to zero — duck-v2 kept 2 of 25 held-out ducks. `to_rknn.py`
+divides the head's stride constant by 320 before quantising (no node added; a node appended to
+the output broke the simulator), and the same model then keeps 27 of 30. The robot's decoder
+(`duck-detect`, `box_unit`) tells the units apart from the data, so it reads either — **from the
+daemon release that carries that change**. An older daemon reads the fractions as pixels and draws
+every duck in the top-left corner. The run is on the Hub as `duck-v2` and as **`v3`**, which
+microduck's seed pin names; `v2` was already a September model, quantised in pixels.
+
+The check runs both models on every boxed frame of the newest reviewed session and fails the
+script if INT8 keeps fewer than 90% of the float model's detections.
 
 10 MB of float ONNX becomes **3.9 MB of INT8 RKNN**, quantised against 120 letterboxed frames drawn
 from the real sessions. The script then runs both models on a frame the corrections say has a duck
@@ -243,8 +278,15 @@ land outside 0..1: a confidence threshold has to be set against the quantised mo
 inherited from the float one.
 
 The robot reads `models/duck_detect.rknn` out of its release (`deploy/robotd.toml`, `[detect]`).
-`uv run model pull` puts the current one — or `--revision duck-v1` a named one — in `weights/`,
-which is what to hand the release build.
+Since September the robot no longer gets the detector from its release. `mediad` reads
+`/opt/robot/detector/current/duck_detect.{rknn,onnx}` (`[duck_detector]` in `deploy/robotd.toml`,
+off by default), and `robotctl duck-detector check` / `sudo robotctl duck-detector update` install a
+tag from this repo's model on the Hub, then restart `mediad`. **Only version-shaped tags count**
+(`v2`, `2.1`): the updater orders tags numerically and never treats `duck-v1` or `duck` as newest,
+though `--version duck-v1` still installs one by name. `model push` warns about both a non-version
+tag and a missing `.rknn`. Fresh boards are seeded from the pin in microduck's `Cargo.toml`
+(`[workspace.metadata.detector]`, currently `duck-v1`). `uv run model pull` still fetches a model
+into `weights/` for a look on the laptop.
 
 ## The Hub, in one place
 

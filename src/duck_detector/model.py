@@ -1,7 +1,6 @@
 """The trained detector, to and from the Hub.
 
-    uv run model push runs/detect/duck-v1          # tagged duck-v1; main points at it
-    uv run model push runs/detect/duck-v1 --tag duck-v1-int8   # a different name, if wanted
+    uv run model push runs/detect/duck --tag v4    # the next version (v3 is current); main follows
     uv run model pull                              # weights/duck_detect.{pt,onnx,rknn} from main
     uv run model pull --revision duck-v1
 

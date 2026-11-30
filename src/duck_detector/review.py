@@ -23,6 +23,7 @@ possible:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -224,6 +225,21 @@ def start_label_studio(port: int, creds: dict) -> subprocess.Popen:
     )
 
 
+# Label Studio's `Project.title` is a CharField(max_length=50), and a session name is the stamp, the
+# tag and the robot: `20261130T102556Z_empty-JJ-openspace-rainyday_cream-dvt-antoine` is 62.
+TITLE_MAX = 50
+
+
+def project_title(session: str) -> str:
+    """The session name, or one that fits: its head and a hash of the whole, so it stays unique and
+    the same on every run (which is how a half-done review is found again). The full name goes in
+    the project's description."""
+    if len(session) <= TITLE_MAX:
+        return session
+    digest = hashlib.sha1(session.encode()).hexdigest()[:8]
+    return f"{session[: TITLE_MAX - 9]}~{digest}"
+
+
 class Client:
     """The little of Label Studio's API this needs, over a logged-in session."""
 
@@ -245,8 +261,13 @@ class Client:
                 "application/x-www-form-urlencoded" if form else "application/json",
             )
             request.add_header("X-CSRFToken", self._cookie("csrftoken"))
-        with self.opener.open(request, timeout=300) as answer:
-            raw = answer.read()
+        try:
+            with self.opener.open(request, timeout=300) as answer:
+                raw = answer.read()
+        except urllib.error.HTTPError as e:
+            # The body is where Label Studio says which field it refused; the status alone is not.
+            detail = e.read().decode("utf-8", "replace")[:500]
+            raise SystemExit(f"label studio refused {method} {path}: {e.code} {detail}") from None
         return json.loads(raw) if raw[:1] in (b"{", b"[") else raw
 
     def wait(self, timeout: float = 300) -> None:
@@ -276,8 +297,9 @@ class Client:
         if not isinstance(projects, dict) or "results" not in projects:
             raise SystemExit(f"logged in, but the api answered: {str(projects)[:200]}")
 
-    def project(self, title: str) -> tuple[int, int]:
+    def project(self, session: str) -> tuple[int, int]:
         """The project for this session, created if absent. Returns (id, tasks it already has)."""
+        title = project_title(session)
         listing = self._call("GET", f"/api/projects?title={urllib.parse.quote(title)}")
         for found in listing.get("results", []):
             if found["title"] == title:
@@ -285,7 +307,9 @@ class Client:
         created = self._call(
             "POST",
             "/api/projects",
-            json.dumps({"title": title, "label_config": LABEL_CONFIG}).encode(),
+            json.dumps(
+                {"title": title, "description": session, "label_config": LABEL_CONFIG}
+            ).encode(),
         )
         if "id" not in created:
             raise SystemExit(f"could not create the project: {str(created)[:300]}")
