@@ -7,10 +7,11 @@ The repository carries the recipe; the Hub carries the rest, in two repos:
   person corrected. The tree is `datasets/` here, minus the two directories that are scratch
   (`review/`, Label Studio's tasks, and `yolo/`, what `dataset build` assembles from the rest).
 * **the model** `pollen-robotics/microduck-duck-detector` — `duck_detect.pt`, `.onnx` and `.rknn`
-  at the root under fixed names, with one git tag per training run (`duck-v1`, …). A robot that
-  wants the current detector downloads `duck_detect.rknn` from `main`; one that wants a known one
-  names the tag. The run's `summary.json`, `results.csv` and `args.yaml` ride along so a number in
-  the model card can be traced to the run that produced it.
+  at the root under fixed names, with one git tag per training run (`v2`, …). A robot installs a
+  tag, not `main`: `robotctl duck-detector update` takes the newest tag that reads as a version
+  number (`v2`, `2.1`), and ignores any other unless named with `--version`. It wants both the
+  `.rknn` and the `.onnx` under that tag. The run's `summary.json`, `results.csv` and `args.yaml`
+  ride along so a number in the model card can be traced to the run that produced it.
 
 Sessions are pushed whole and never rewritten: a frame that reached the Hub is a frame somebody
 may have labelled, and labels name frames by file. Corrections are the one thing that changes, and
@@ -250,8 +251,7 @@ def push_model(
 
     Whatever of `.pt`, `.onnx` and `.rknn` exists is sent — the RKNN arrives later than the other
     two, from `scripts/to_rknn.py`, and pushing the same run again adds it under the same tag by
-    moving the tag. A robot reads `duck_detect.rknn` off `main`, so the last push is the current
-    detector; the tags are how to get back to the previous one.
+    moving the tag. `main` follows the last push; a robot follows the newest version-shaped tag.
     """
     from huggingface_hub import CommitOperationAdd
 
@@ -260,6 +260,18 @@ def push_model(
     if not found:
         raise SystemExit(f"no weights in {weights} — `uv run train --export` writes them")
     tag = tag or run.name
+    if not is_version(tag):
+        print(
+            f"== {tag!r} is not a version tag, so `robotctl duck-detector update` never picks it "
+            "on its own (only with --version). --tag v<N> for a model meant for robots.",
+            file=sys.stderr,
+        )
+    if not {".rknn", ".onnx"} <= {p.suffix for p in found}:
+        print(
+            "== no .rknn yet: a robot refuses a tag without both .rknn and .onnx. "
+            "Run scripts/to_rknn.py, then push again with the same tag.",
+            file=sys.stderr,
+        )
     ensure_repo(repo, "model", private=private)
 
     operations = [
@@ -291,6 +303,13 @@ def push_model(
     hf.create_tag(repo, tag=tag, repo_type="model", revision=commit.oid, exist_ok=True)
     print(f"== https://huggingface.co/{repo}/tree/{tag}", file=sys.stderr)
     return commit.oid
+
+
+def is_version(tag: str) -> bool:
+    """What the robot's updater counts as a version (`updater/src/policy.rs::version_of`):
+    an optional leading `v`, then numbers split by `.`, `-` or `_`. `duck-v1` is not one."""
+    parts = tag.lstrip("vV").replace("-", ".").replace("_", ".").split(".")
+    return all(part.isdigit() for part in parts)
 
 
 def pull_model(
@@ -347,7 +366,8 @@ Finds other Microducks in a Microduck's camera. One class, `duck`, 320×320 lett
 [`{DATASET_REPO}`](https://huggingface.co/datasets/{DATASET_REPO}) and run on the robot by
 `duck-detect` in [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
 
-Current run: **`{tag}`** — {formats}. Every run is a git tag on this repo; `main` is the latest.
+Current run: **`{tag}`** — {formats}. Every run is a git tag on this repo; `main` is the latest,
+and a robot installs the newest version-shaped tag (`v2`, …) with `robotctl duck-detector update`.
 
 | metric | value |
 |---|---|
