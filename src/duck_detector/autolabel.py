@@ -139,13 +139,20 @@ def to_yolo(box: list[float], width: int, height: int) -> str:
 def sheet(rows: list[tuple[Path, list]], out: Path, columns: int = 6, thumb: int = 220) -> None:
     """A contact sheet with the boxes drawn on, for looking at rather than for training."""
     cells = [(f, boxes) for f, boxes in rows]
-    height = thumb * 16 // 9
+    if not cells:
+        return
+    # The tile takes the frames' own shape: portrait on an alpha (720x1280), landscape on a beta
+    # or DVT (1280x720). A fixed portrait tile squashes the wide camera's frames.
+    with Image.open(cells[0][0]) as first:
+        aspect = first.height / first.width
+    width = thumb if aspect >= 1 else thumb * 3 // 2
+    height = round(width * aspect)
     grid_rows = (len(cells) + columns - 1) // columns
-    canvas = Image.new("RGB", (columns * thumb, grid_rows * height), "black")
+    canvas = Image.new("RGB", (columns * width, grid_rows * height), "black")
     for index, (path, boxes) in enumerate(cells):
         image = Image.open(path)
-        scale_x, scale_y = thumb / image.width, height / image.height
-        small = image.resize((thumb, height))
+        scale_x, scale_y = width / image.width, height / image.height
+        small = image.resize((width, height))
         draw = ImageDraw.Draw(small)
         for box, score, label in boxes:
             x0, y0, x1, y1 = box
@@ -156,7 +163,7 @@ def sheet(rows: list[tuple[Path, list]], out: Path, columns: int = 6, thumb: int
             )
             draw.text((x0 * scale_x + 2, y0 * scale_y + 2), f"{score:.2f} {label}", fill="lime")
         draw.text((4, 4), path.name.replace("frame_", "").replace(".jpg", ""), fill="yellow")
-        canvas.paste(small, ((index % columns) * thumb, (index // columns) * height))
+        canvas.paste(small, ((index % columns) * width, (index // columns) * height))
     canvas.save(out)
 
 
@@ -181,7 +188,7 @@ def run(
         frames = frames[:limit]
     out.mkdir(parents=True, exist_ok=True)
 
-    device = prepare_cuda()
+    device = prepare_cuda(mps=True)
     print(f"{MODEL} on {device}: {len(frames)} frames, threshold {threshold}")
     processor, model = load(device)
 

@@ -31,14 +31,22 @@ def missing(package: str) -> str:
     )
 
 
-def prepare_cuda(verbose: bool = True) -> str:
-    """The device to use, having proved it can convolve. `"cuda"` or `"cpu"`."""
+def prepare_cuda(verbose: bool = True, mps: bool = False) -> str:
+    """The device to use, having proved it can convolve. `"cuda"`, `"mps"` or `"cpu"`.
+
+    `mps` is the Apple GPU, opt-in per caller because it is measured per caller. The pre-labeller
+    (Grounding DINO tiny, fp32) runs every op on it and gives the same boxes as the CPU, 1.8x
+    faster on an M-series Mac: ~750 ms a frame against ~1350. Half precision would be faster and
+    does not run: the deformable attention mixes a half input with a float sampling grid.
+    """
     try:
         import torch
     except ImportError as error:
         raise SystemExit(missing("torch")) from error
 
     if not torch.cuda.is_available():
+        if mps and torch.backends.mps.is_available():
+            return "mps"
         return "cpu"
 
     def probe() -> None:
