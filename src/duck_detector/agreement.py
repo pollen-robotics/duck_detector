@@ -17,7 +17,10 @@ import argparse
 import json
 from pathlib import Path
 
-DATASETS = Path("datasets")
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
+
+DATASETS = DUCK.root
 
 # A box this close to the pre-label was accepted rather than redrawn. Deliberately strict: the
 # question is what a person had to *touch*, and a nudge is a touch.
@@ -42,11 +45,11 @@ def yolo_to_xyxy(line: str) -> tuple[float, float, float, float]:
     return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
 
 
-def compare(session: Path) -> dict:
+def compare(session: Path, detector: Profile = DUCK) -> dict:
     from PIL import Image
 
-    pre_path = DATASETS / "labelled" / session.name / "labels.json"
-    reviewed = DATASETS / "reviewed" / session.name
+    pre_path = detector.labelled / session.name / "labels.json"
+    reviewed = detector.reviewed / session.name
     if not pre_path.exists():
         raise SystemExit(f"no pre-labels at {pre_path}")
     if not reviewed.is_dir():
@@ -118,9 +121,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Compare the pre-labels with the corrections.")
     parser.add_argument("session", type=Path, help="a datasets/raw/<session> directory")
     parser.add_argument("--json", action="store_true", help="print the numbers and nothing else")
+    detectors.add_argument(parser)
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
+    detectors.check_session(args.session, detector)
 
-    result = compare(args.session)
+    result = compare(args.session, detector)
     if args.json:
         print(json.dumps(result, indent=2))
         return

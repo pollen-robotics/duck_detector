@@ -43,10 +43,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from duck_detector import robot
+from duck_detector import detectors, robot
 
 # Where a pulled session lands. Not in the repo — see .gitignore — but on the Hub, see `hub.py`.
-DEFAULT_ROOT = Path("datasets/raw")
+# The duck's; another detector's sessions land in its own tree (`detectors.py`).
+DEFAULT_ROOT = detectors.DUCK.raw
 
 # The upright frame is 720 wide and 1280 tall; `longest` is a downscale-only cap, so this asks for
 # every pixel the camera has. The console streams at 640 because a browser does not want more.
@@ -84,9 +85,16 @@ class Session:
     longest: int = DEFAULT_LONGEST
     quality: int = 90
     hello: dict[str, Any] = field(default_factory=dict)
+    # Which detector the session was captured for (`detectors.py`). What was put in front of the
+    # camera is the difference, and it is what stops a session being labelled as the wrong class.
+    detector: str = detectors.DEFAULT
 
     def write(self, path: Path) -> None:
-        path.write_text(json.dumps(asdict(self), indent=2) + "\n")
+        record = asdict(self)
+        # A duck's record is written as it always was: no field means duck, to every reader.
+        if self.detector == detectors.DEFAULT:
+            del record["detector"]
+        path.write_text(json.dumps(record, indent=2) + "\n")
 
 
 def lan_address(probe: str = "1.1.1.1") -> str:
@@ -295,6 +303,7 @@ async def run(args: argparse.Namespace, lane: robot.Lane, out: dict) -> Path:
         longest=args.longest,
         quality=args.quality,
         hello=receiver.hello.result(),
+        detector=getattr(args, "detector", detectors.DEFAULT),
     ).write(local_dir / "session.json")
 
     span = (receiver.last_at or 0) - (receiver.first_at or 0)
@@ -355,12 +364,18 @@ def main() -> None:
     parser.add_argument("--quality", type=int, default=90, help="JPEG quality on the robot")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="where the robot dials in")
     parser.add_argument("--advertise", help="this laptop's address as the robot sees it")
-    parser.add_argument("--root", default=str(DEFAULT_ROOT))
+    parser.add_argument(
+        "--root", default=argparse.SUPPRESS, help=f"default: {DEFAULT_ROOT}, or the detector's"
+    )
+    detectors.add_argument(parser)
     parser.add_argument("--note", default="", help="anything worth remembering about this session")
     parser.add_argument("--push", action="store_true", help="upload the session to the Hub after")
     parser.add_argument("--dry-run", action="store_true", help="open the session, stream nothing")
     parser.add_argument("-v", "--verbose", action="store_true", help="log the signalling and calls")
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
+    if not hasattr(args, "root"):
+        args.root = str(detector.raw)
     if args.verbose:
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
 
@@ -371,7 +386,7 @@ def main() -> None:
     if args.push and local_dir is not None:
         from duck_detector import hub
 
-        hub.push_sessions([local_dir.name])
+        hub.push_sessions([local_dir.name], detector=detector)
 
 
 if __name__ == "__main__":
