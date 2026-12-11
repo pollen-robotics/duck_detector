@@ -169,12 +169,21 @@ sudo robotctl detector update object
 - **A session knows its detector** (`"detector": "object"` in `session.json`; a duck's has no such
   field). `review`, `dataset build` and `dataset push` refuse a session that sits in the other
   detector's tree or is named without the right `--detector`, so a duck is never labelled `object`.
-- **The prompt is a first guess, untested on real frames**: `"a bottle cap. a pen. a small
-  object."`, in `detectors.py`. Run `uv run autolabel datasets/object/raw/<session> --detector
-  object --sheet --limit 30` on the first session and read the sheet before reviewing anything.
-- **Triage may pick the wrong frames.** It ranks by edge content, which was right for "a room with
-  a duck in it" and is unproven for "a bottle cap on a bare floor", the frame with the least in
-  it. `uv run triage datasets/object/raw/<session> --want 120` before `review` keeps more of them.
+- **The prompt has been looked at on one room only**: `"a bottle cap. a pen. a small object."`,
+  with a lower threshold (0.25) and a smaller largest box (10 % of the frame) than the duck's,
+  all in `detectors.py` with the counts behind them. It boxes roughly four in five of the objects
+  within a metre and about a third of its boxes are wrong (a slipper, a bag on a shelf, a second
+  box round the same pen). Past a metre it finds little.
+- **Triage picks the wrong frames for this detector.** It keeps the sharpest, busiest frames:
+  shelves and furniture, and a robot standing still sends the same one twenty times. The frames
+  it drops are the blurred ones and the bare floor with a cap on it, which are the ones this
+  detector is for. Until triage knows better, keep every frame and skip in Label Studio what
+  cannot be labelled (a skipped frame is left out of the dataset; an empty one submitted is a
+  negative):
+
+  ```bash
+  uv run triage datasets/object/raw/<session> --want 500 --negatives 0   # before review
+  ```
 - **`watch` follows the model's class**: an `object` model is scored against the object
   corrections with nothing more said; `--detector` overrides.
 

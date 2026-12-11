@@ -51,6 +51,10 @@ class Profile:
     boxes_on: str
     finds: str
     false_find: str
+    # The pre-labeller's two numbers. A box scoring under `threshold` is not drawn, and one
+    # covering more than `max_area` of the frame is the room and is dropped.
+    threshold: float = 0.30
+    max_area: float = 0.45
 
     @property
     def raw(self) -> Path:
@@ -116,15 +120,35 @@ def _repos(name: str) -> tuple[str, str]:
 # finds the cushion instead.
 DUCK_PROMPT = "a small robot. a toy robot."
 
-# **Untested on real frames: no object session exists yet.** A first guess, to be argued with on
-# the first contact sheet (`uv run autolabel <session> --detector object --sheet --limit 30`).
-#
 # The known objects by name, then one phrase for whatever else is lying there. No "floor", no
 # "ground", no "on the …": each would be a query of its own, and the floor fills these frames.
 # No colour either: the first cap is orange, the next thing to pick up will not be.
-# "a small object" is the phrase to drop first if the sheet shows it boxing chair legs and shoes;
-# a pre-label that invents a box costs a Delete, one that misses the cap costs drawing it.
+#
+# **Looked at on the first two sessions** (11 Dec 2026, one living room, 324 frames; counts by eye
+# on 24 of them, 61 objects in view). At 0.30 it boxed 42 of the 61 with 10 wrong boxes. Five
+# rewordings were tried on the same frames and none was better by more than the noise: adding
+# "a lighter" 40 and 8, naming everything and dropping "a small object" 38 and 8, "a pen. a small
+# object." 37 and 7. What each phrase does:
+#
+# * "a pen" is the strong one: 0.7–0.85 on a pen within a metre, and a box with the shadow in it.
+# * "a small object" finds the nondescript things (a grey block, a lighter, the cap) tightly and
+#   misses pens. It also boxes a slipper.
+# * "a bottle cap" finds the cap about half the time, and is the phrase that calls a slipper a
+#   bottle cap at 0.7 and the sofa one at 0.4. It stays because the cap is the object that matters.
+#
+# What did help is in the profile's two numbers below, not in the words.
 OBJECT_PROMPT = "a bottle cap. a pen. a small object."
+
+# 0.25, where the duck's is 0.30: on the same 12 frames the objects found went from 27 of 37 to
+# about 35, for about a dozen more boxes to delete (a second, looser box round a thing already
+# boxed, and book spines in a blurred frame). Deleting a box is a keystroke; drawing a tight one
+# round a 3 cm cap is the slow part of the review.
+OBJECT_THRESHOLD = 0.25
+
+# Nothing this detector is for fills a tenth of the frame: a 3 cm cap at 15 cm is 2 %, a pen lying
+# across the view at 15 cm perhaps 5 %. Every box over 10 % at 0.30 that was looked at was a sofa,
+# a cabinet or a table (52 of 745 over the two sessions), bar one drawn round two pens at once.
+OBJECT_MAX_AREA = 0.10
 
 
 DEFAULT = "duck"
@@ -160,6 +184,8 @@ OBJECT = Profile(
     boxes_on="the small objects lying on the floor that it could pick up",
     finds="Finds small objects on the floor in front of a Microduck, for it to pick up.",
     false_find="an empty floor finds objects in every scuff and shadow",
+    threshold=OBJECT_THRESHOLD,
+    max_area=OBJECT_MAX_AREA,
 )
 
 PROFILES = {profile.name: profile for profile in (DUCK, OBJECT)}

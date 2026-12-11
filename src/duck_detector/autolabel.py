@@ -47,8 +47,8 @@ NMS_IOU = 0.5
 
 # A box bigger than this fraction of the frame is the room, not a robot. It happens when a phrase
 # grounds to the whole scene, and one such box in a training set teaches the model that everything
-# is a duck.
-MAX_AREA = 0.45
+# is a duck. Each detector has its own, with its threshold, in `detectors.py`; this is the duck's.
+MAX_AREA = DUCK.max_area
 
 
 def load(device: str):
@@ -104,7 +104,13 @@ def suppress(found: list[tuple[list[float], float, str]]) -> list[tuple[list[flo
 
 
 def detect(
-    processor, model, image: Image.Image, device: str, box_threshold: float, prompt: str = PROMPT
+    processor,
+    model,
+    image: Image.Image,
+    device: str,
+    box_threshold: float,
+    prompt: str = PROMPT,
+    max_area: float = MAX_AREA,
 ):
     import torch
 
@@ -128,7 +134,7 @@ def detect(
     found = [
         (box, score, label)
         for box, score, label in found
-        if (box[2] - box[0]) * (box[3] - box[1]) / frame_area <= MAX_AREA
+        if (box[2] - box[0]) * (box[3] - box[1]) / frame_area <= max_area
     ]
     return suppress(found)
 
@@ -176,7 +182,7 @@ def run(
     session: Path,
     out: Path,
     *,
-    threshold: float = 0.30,
+    threshold: float | None = None,
     use_all: bool = False,
     limit: int = 0,
     make_sheet: bool = False,
@@ -189,6 +195,8 @@ def run(
     """
     from duck_detector.torchsetup import prepare_cuda
 
+    if threshold is None:
+        threshold = detector.threshold
     frames = selected_frames(session, use_all)
     if limit:
         frames = frames[:limit]
@@ -203,7 +211,9 @@ def run(
     records, rows, boxes_total = [], [], 0
     for path in frames:
         image = Image.open(path).convert("RGB")
-        found = detect(processor, model, image, device, threshold, detector.prompt)
+        found = detect(
+            processor, model, image, device, threshold, detector.prompt, detector.max_area
+        )
         boxes_total += len(found)
         (out / f"{path.stem}.txt").write_text(
             "".join(to_yolo(box, image.width, image.height) + "\n" for box, _, _ in found)
@@ -251,7 +261,9 @@ def main() -> None:
         "--out", type=Path, default=None, help="default datasets/labelled/<session>"
     )
     detectors.add_argument(parser)
-    parser.add_argument("--threshold", type=float, default=0.30)
+    parser.add_argument(
+        "--threshold", type=float, default=None, help="default the detector's own: 0.30 for duck"
+    )
     parser.add_argument("--all", action="store_true", help="ignore triage.json and do every frame")
     parser.add_argument("--sheet", action="store_true", help="render a contact sheet to look at")
     parser.add_argument("--limit", type=int, default=0, help="stop after N frames (a quick look)")

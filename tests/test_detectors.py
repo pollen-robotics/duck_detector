@@ -244,8 +244,8 @@ def test_the_pre_labeller_is_asked_with_the_detectors_prompt(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     asked = []
 
-    def detect(processor, model, image, device, threshold, prompt=autolabel.PROMPT):
-        asked.append(prompt)
+    def detect(processor, model, image, device, threshold, prompt, max_area):
+        asked.append((prompt, threshold, max_area))
         return [([10.0, 10.0, 40.0, 40.0], 0.9, "a bottle cap")]
 
     monkeypatch.setattr(torchsetup, "prepare_cuda", lambda **k: "cpu")
@@ -257,7 +257,8 @@ def test_the_pre_labeller_is_asked_with_the_detectors_prompt(tmp_path, monkeypat
         out = tmp_path / "out" / profile.name
         autolabel.run(raw, out, detector=profile)
         assert json.loads((out / "labels.json").read_text())["prompt"] == profile.prompt
-    assert asked == [DUCK.prompt, OBJECT.prompt]
+    # The duck's numbers are the ones it always had; the object's are its own.
+    assert asked == [(DUCK.prompt, 0.30, 0.45), (OBJECT.prompt, 0.25, 0.10)]
 
 
 # ── dataset ──────────────────────────────────────────────────────────────────

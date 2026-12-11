@@ -110,7 +110,7 @@ def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> P
         autolabel.run(
             session,
             labels,
-            threshold=0.30,
+            threshold=detector.threshold,
             use_all=False,
             limit=0,
             make_sheet=True,
