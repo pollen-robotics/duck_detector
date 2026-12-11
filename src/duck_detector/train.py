@@ -4,6 +4,7 @@
     uv run train                      # yolo11n at 320, on datasets/yolo
     uv run train --export             # and write the ONNX the RKNN conversion takes
     uv run train --export --push      # and put the run on the Hub, tagged with its name
+    uv run train --detector object    # another detector: datasets/object/yolo, runs/detect/object
 
 Choices worth knowing, all of them driven by what the first session's frames look like:
 
@@ -24,7 +25,9 @@ import argparse
 import json
 from pathlib import Path
 
-DATA = Path("datasets/yolo/data.yaml")
+from duck_detector import detectors
+
+DATA = detectors.DUCK.data_yaml
 
 
 def main() -> None:
@@ -32,19 +35,29 @@ def main() -> None:
         description="Fine-tune and export the duck detector.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--data", type=Path, default=DATA)
+    parser.add_argument(
+        "--data", type=Path, default=argparse.SUPPRESS, help=f"default: {DATA}, or the detector's"
+    )
     parser.add_argument("--model", default="yolo11n.pt", help="COCO-pretrained starting point")
     parser.add_argument("--imgsz", type=int, default=320)
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--batch", type=int, default=32)
-    parser.add_argument("--name", default="duck", help="run name under runs/")
+    parser.add_argument(
+        "--name", default=argparse.SUPPRESS, help="run name under runs/; default: the detector's"
+    )
+    detectors.add_argument(parser)
     parser.add_argument("--device", default=None, help="cuda index, or cpu")
     parser.add_argument("--export", action="store_true", help="write ONNX when training finishes")
     parser.add_argument("--push", action="store_true", help="upload the run to the Hub after")
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
+    if not hasattr(args, "data"):
+        args.data = detector.data_yaml
+    if not hasattr(args, "name"):
+        args.name = detector.run
 
     if not args.data.exists():
-        raise SystemExit(f"no {args.data} — run `uv run dataset build` first")
+        raise SystemExit(f"no {args.data} — run `uv run dataset build{detector.flag}` first")
     header = args.data.read_text().splitlines()[0]
     if "SMOKE" in header:
         print("!! smoke dataset: one session split by frame. The val numbers mean nothing.\n")
@@ -136,7 +149,7 @@ def main() -> None:
     if args.push:
         from duck_detector import hub
 
-        hub.push_model(run)
+        hub.push_model(run, detector=detector)
 
 
 if __name__ == "__main__":

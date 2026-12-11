@@ -25,6 +25,9 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
+
 # Small, fast, and good at natural phrases. The alternative measured here was OWLv2, which wants
 # noun phrases rather than descriptions and did worse on a robot it has never seen.
 MODEL = "IDEA-Research/grounding-dino-tiny"
@@ -34,9 +37,9 @@ MODEL = "IDEA-Research/grounding-dino-tiny"
 # as well — and it did, in a third of the frames, with a box the size of the frame. Noun phrases
 # only, and nothing in them that is also furniture.
 #
-# Colour is deliberately absent: these robots come in blue, white and grey shells, so "yellow duck"
-# finds the cushion instead.
-PROMPT = "a small robot. a toy robot."
+# The prompts themselves are in `detectors.py`, one per detector, with what each leaves out and
+# why. This is the duck's, under its old name.
+PROMPT = DUCK.prompt
 
 # Two phrases mean the same duck can come back twice, once per phrase. Class-agnostic, because
 # there is one class here and the phrase that found it does not matter.
@@ -44,8 +47,8 @@ NMS_IOU = 0.5
 
 # A box bigger than this fraction of the frame is the room, not a robot. It happens when a phrase
 # grounds to the whole scene, and one such box in a training set teaches the model that everything
-# is a duck.
-MAX_AREA = 0.45
+# is a duck. Each detector has its own, with its threshold, in `detectors.py`; this is the duck's.
+MAX_AREA = DUCK.max_area
 
 
 def load(device: str):
@@ -100,10 +103,18 @@ def suppress(found: list[tuple[list[float], float, str]]) -> list[tuple[list[flo
     return kept
 
 
-def detect(processor, model, image: Image.Image, device: str, box_threshold: float):
+def detect(
+    processor,
+    model,
+    image: Image.Image,
+    device: str,
+    box_threshold: float,
+    prompt: str = PROMPT,
+    max_area: float = MAX_AREA,
+):
     import torch
 
-    inputs = processor(images=image, text=PROMPT, return_tensors="pt").to(device)
+    inputs = processor(images=image, text=prompt, return_tensors="pt").to(device)
     with torch.no_grad():
         outputs = model(**inputs)
     result = processor.post_process_grounded_object_detection(
@@ -123,7 +134,7 @@ def detect(processor, model, image: Image.Image, device: str, box_threshold: flo
     found = [
         (box, score, label)
         for box, score, label in found
-        if (box[2] - box[0]) * (box[3] - box[1]) / frame_area <= MAX_AREA
+        if (box[2] - box[0]) * (box[3] - box[1]) / frame_area <= max_area
     ]
     return suppress(found)
 
@@ -171,10 +182,11 @@ def run(
     session: Path,
     out: Path,
     *,
-    threshold: float = 0.30,
+    threshold: float | None = None,
     use_all: bool = False,
     limit: int = 0,
     make_sheet: bool = False,
+    detector: Profile = DUCK,
 ) -> int:
     """Pre-label a session. Returns the number of boxes drawn.
 
@@ -183,6 +195,8 @@ def run(
     """
     from duck_detector.torchsetup import prepare_cuda
 
+    if threshold is None:
+        threshold = detector.threshold
     frames = selected_frames(session, use_all)
     if limit:
         frames = frames[:limit]
@@ -190,12 +204,16 @@ def run(
 
     device = prepare_cuda(mps=True)
     print(f"{MODEL} on {device}: {len(frames)} frames, threshold {threshold}")
+    if detector is not DUCK:
+        print(f"prompt: {detector.prompt!r}")
     processor, model = load(device)
 
     records, rows, boxes_total = [], [], 0
     for path in frames:
         image = Image.open(path).convert("RGB")
-        found = detect(processor, model, image, device, threshold)
+        found = detect(
+            processor, model, image, device, threshold, detector.prompt, detector.max_area
+        )
         boxes_total += len(found)
         (out / f"{path.stem}.txt").write_text(
             "".join(to_yolo(box, image.width, image.height) + "\n" for box, _, _ in found)
@@ -213,7 +231,12 @@ def run(
 
     (out / "labels.json").write_text(
         json.dumps(
-            {"model": MODEL, "prompt": PROMPT, "threshold": threshold, "frames": records},
+            {
+                "model": MODEL,
+                "prompt": detector.prompt,
+                "threshold": threshold,
+                "frames": records,
+            },
             indent=2,
         )
         + "\n"
@@ -237,15 +260,21 @@ def main() -> None:
     parser.add_argument(
         "--out", type=Path, default=None, help="default datasets/labelled/<session>"
     )
-    parser.add_argument("--threshold", type=float, default=0.30)
+    detectors.add_argument(parser)
+    parser.add_argument(
+        "--threshold", type=float, default=None, help="default the detector's own: 0.30 for duck"
+    )
     parser.add_argument("--all", action="store_true", help="ignore triage.json and do every frame")
     parser.add_argument("--sheet", action="store_true", help="render a contact sheet to look at")
     parser.add_argument("--limit", type=int, default=0, help="stop after N frames (a quick look)")
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
+    detectors.check_session(args.session, detector)
 
     run(
         args.session,
-        args.out or Path("datasets/labelled") / args.session.name,
+        args.out or detector.labelled / args.session.name,
+        detector=detector,
         threshold=args.threshold,
         use_all=args.all,
         limit=args.limit,

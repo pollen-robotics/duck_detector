@@ -18,6 +18,10 @@ possible:
   for an organisation ("legacy token authentication has been disabled") and its `/api/token/`
   endpoint wants an authenticated session already. So: log in at the form the browser uses, keep
   the cookie, and echo the CSRF token on every write.
+
+`--detector object` reviews a session of another detector (`detectors.py`): its label, its prompt,
+its folders under `datasets/object/`. A session says which detector it was captured for, and this
+refuses one that does not match rather than draw `duck` boxes on bottle caps.
 """
 
 from __future__ import annotations
@@ -38,40 +42,49 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-DATASETS = Path("datasets")
-REVIEW = DATASETS / "review"
-REVIEWED = DATASETS / "reviewed"
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
+
+# The duck's, kept under their old names for whoever imports them.
+DATASETS = DUCK.root
+REVIEW = DUCK.review
+REVIEWED = DUCK.reviewed
 INSTANCE = Path(".label-studio")
 
 # One class. `duck` rather than `robot`, because a Reachy Mini in the background is a negative
 # rather than a smaller duck.
-CLASS = "duck"
+CLASS = DUCK.label
 
-# `hotkey="1"` because with one class there is no reason to reach for the mouse to say which label
-# you mean, and the shortcut only exists if the config asks for it.
-LABEL_CONFIG = f"""<View>
+
+def label_config(detector: Profile = DUCK) -> str:
+    """`hotkey="1"` because with one class there is no reason to reach for the mouse to say which
+    label you mean, and the shortcut only exists if the config asks for it."""
+    return f"""<View>
   <Image name="image" value="$image" zoom="true" zoomControl="true" rotateControl="false"/>
   <RectangleLabels name="label" toName="image">
-    <Label value="{CLASS}" background="#00c853" hotkey="1"/>
+    <Label value="{detector.label}" background="#00c853" hotkey="1"/>
   </RectangleLabels>
 </View>
 """
 
 
+LABEL_CONFIG = label_config()
+
+
 # ── the frames ────────────────────────────────────────────────────────────────
 
 
-def local_files_url(path: Path) -> str:
+def local_files_url(path: Path, detector: Profile = DUCK) -> str:
     """The URL Label Studio serves a local file at, relative to the document root.
 
     Resolved on both sides, because the path arrives either way: `datasets/raw/x` from a shell and
     `/home/…/datasets/raw/x` from a tab-completion.
     """
-    root = (Path.cwd() / DATASETS).resolve()
+    root = (Path.cwd() / detector.root).resolve()
     return f"/data/local-files/?d={path.resolve().relative_to(root)}"
 
 
-def ensure_prepared(session: Path, relabel: bool) -> Path:
+def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> Path:
     """Triage and pre-label the session if that has not happened, then write the tasks.
 
     Skipped where the outputs already exist, so re-running this on a session you are halfway
@@ -91,15 +104,23 @@ def ensure_prepared(session: Path, relabel: bool) -> Path:
             + "\n"
         )
 
-    labels = DATASETS / "labelled" / session.name
+    labels = detector.labelled / session.name
     if relabel or not (labels / "labels.json").exists():
         print("== pre-label: drawing the first boxes (the slow step)")
-        autolabel.run(session, labels, threshold=0.30, use_all=False, limit=0, make_sheet=True)
+        autolabel.run(
+            session,
+            labels,
+            threshold=detector.threshold,
+            use_all=False,
+            limit=0,
+            make_sheet=True,
+            detector=detector,
+        )
 
-    return prepare(session, labels)
+    return prepare(session, labels, detector)
 
 
-def prepare(session: Path, labels: Path) -> Path:
+def prepare(session: Path, labels: Path, detector: Profile = DUCK) -> Path:
     """Label Studio tasks for one session, with the pre-labeller's boxes as predictions."""
     from PIL import Image
 
@@ -141,20 +162,20 @@ def prepare(session: Path, labels: Path) -> Path:
                         "width": 100 * (x1 - x0) / width,
                         "height": 100 * (y1 - y0) / height,
                         "rotation": 0,
-                        "rectanglelabels": [CLASS],
+                        "rectanglelabels": [detector.label],
                     },
                     "score": box["score"],
                 }
             )
         tasks.append(
             {
-                "data": {"image": local_files_url(frame)},
+                "data": {"image": local_files_url(frame, detector)},
                 "meta": {"session": session.name, "frame": frame.name},
                 "predictions": [{"model_version": model, "result": results}] if results else [],
             }
         )
 
-    out = REVIEW / session.name
+    out = detector.review / session.name
     out.mkdir(parents=True, exist_ok=True)
     path = out / "tasks.json"
     path.write_text(json.dumps(tasks, indent=2) + "\n")
@@ -189,8 +210,10 @@ def free_port(start: int) -> int:
     raise SystemExit(f"no free port between {start} and {start + 20}")
 
 
-def start_label_studio(port: int, creds: dict) -> subprocess.Popen:
-    root = (Path.cwd() / DATASETS).resolve()
+def start_label_studio(port: int, creds: dict, detector: Profile = DUCK) -> subprocess.Popen:
+    # The document root is the detector's own tree, so one run of Label Studio can only ever be
+    # shown one detector's frames.
+    root = (Path.cwd() / detector.root).resolve()
     env = os.environ | {
         # Without these two, Label Studio refuses to read a frame off the disk and every task shows
         # an empty image area.
@@ -297,7 +320,7 @@ class Client:
         if not isinstance(projects, dict) or "results" not in projects:
             raise SystemExit(f"logged in, but the api answered: {str(projects)[:200]}")
 
-    def project(self, session: str) -> tuple[int, int]:
+    def project(self, session: str, config: str = LABEL_CONFIG) -> tuple[int, int]:
         """The project for this session, created if absent. Returns (id, tasks it already has)."""
         title = project_title(session)
         listing = self._call("GET", f"/api/projects?title={urllib.parse.quote(title)}")
@@ -307,9 +330,7 @@ class Client:
         created = self._call(
             "POST",
             "/api/projects",
-            json.dumps(
-                {"title": title, "description": session, "label_config": LABEL_CONFIG}
-            ).encode(),
+            json.dumps({"title": title, "description": session, "label_config": config}).encode(),
         )
         if "id" not in created:
             raise SystemExit(f"could not create the project: {str(created)[:300]}")
@@ -349,7 +370,9 @@ class Client:
 # ── the corrections, coming back ──────────────────────────────────────────────
 
 
-def write_labels(tasks: list, session_name: str | None = None) -> tuple[int, int]:
+def write_labels(
+    tasks: list, session_name: str | None = None, detector: Profile = DUCK
+) -> tuple[int, int]:
     """Label Studio annotations to YOLO labels. Returns (frames written, boxes).
 
     A task nobody opened has no annotation and is skipped rather than written as an empty label:
@@ -385,7 +408,7 @@ def write_labels(tasks: list, session_name: str | None = None) -> tuple[int, int
             width, height = value["width"] / 100, value["height"] / 100
             lines.append(f"0 {cx:.6f} {cy:.6f} {width:.6f} {height:.6f}")
 
-        out = REVIEWED / session
+        out = detector.reviewed / session
         out.mkdir(parents=True, exist_ok=True)
         (out / f"{Path(frame).stem}.txt").write_text("".join(line + "\n" for line in lines))
         written += 1
@@ -393,11 +416,11 @@ def write_labels(tasks: list, session_name: str | None = None) -> tuple[int, int
     return written, boxes
 
 
-def import_export(export: Path) -> None:
+def import_export(export: Path, detector: Profile = DUCK) -> None:
     """A Label Studio export read off disk — the escape hatch for when the API round trip did not
     happen (a crash, or a project somebody set up by hand)."""
-    written, boxes = write_labels(json.loads(export.read_text()))
-    print(f"{written} frames, {boxes} boxes → {REVIEWED}")
+    written, boxes = write_labels(json.loads(export.read_text()), detector=detector)
+    print(f"{written} frames, {boxes} boxes → {detector.reviewed}")
 
 
 # ── the one command ───────────────────────────────────────────────────────────
@@ -413,20 +436,27 @@ def _interrupt(*_: object) -> None:
     raise KeyboardInterrupt
 
 
-def run(session: Path, port: int, relabel: bool, open_browser: bool, push: bool = False) -> None:
+def run(
+    session: Path,
+    port: int,
+    relabel: bool,
+    open_browser: bool,
+    push: bool = False,
+    detector: Profile = DUCK,
+) -> None:
     signal.signal(signal.SIGTERM, _interrupt)
-    tasks = ensure_prepared(session, relabel)
+    tasks = ensure_prepared(session, relabel, detector)
     creds = credentials()
     port = free_port(port)
-    server = start_label_studio(port, creds)
+    server = start_label_studio(port, creds, detector)
     client = Client(f"http://localhost:{port}")
     project = None
 
     try:
         client.wait()
         client.login(creds)
-        project, existing = client.project(session.name)
-        client.ensure_local_storage(project, DATASETS / "raw")
+        project, existing = client.project(session.name, label_config(detector))
+        client.ensure_local_storage(project, detector.raw)
         if existing:
             print(f"== project {project} already holds {existing} tasks; not importing again")
         else:
@@ -446,7 +476,7 @@ def run(session: Path, port: int, relabel: bool, open_browser: bool, push: bool 
             f"\n  {url}\n"
             f"  sign in once as {creds['email']} / {creds['password']}\n\n"
             "  the keys that matter:\n"
-            "    1              select the duck label (then drag a box)\n"
+            f"    1              select the {detector.label} label (then drag a box)\n"
             "    Ctrl+Enter     submit and go to the next frame\n"
             "    Delete         remove the selected box\n"
             "    Ctrl+Z         undo\n"
@@ -478,15 +508,19 @@ def run(session: Path, port: int, relabel: bool, open_browser: bool, push: bool 
         except subprocess.TimeoutExpired:
             server.kill()
         if pulled is not None:
-            written, boxes = write_labels(pulled, session.name)
-            print(f"== {written} frames reviewed, {boxes} boxes → {REVIEWED / session.name}")
+            written, boxes = write_labels(pulled, session.name, detector)
+            print(
+                f"== {written} frames reviewed, {boxes} boxes → {detector.reviewed / session.name}"
+            )
             if written and push:
                 from duck_detector import hub
 
-                hub.push_sessions([session.name])
+                hub.push_sessions([session.name], detector=detector)
             elif written:
+                flag = detector.flag
                 print(
-                    "   next: uv run dataset push, then uv run dataset build (two sessions or more)"
+                    f"   next: uv run dataset push{flag}, then uv run dataset build{flag} "
+                    "(two sessions or more)"
                 )
 
 
@@ -509,16 +543,19 @@ def main() -> None:
         default=None,
         help="read a Label Studio JSON export from disk instead (an escape hatch)",
     )
+    detectors.add_argument(parser)
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
 
     if args.import_file:
-        import_export(args.import_file)
+        import_export(args.import_file, detector)
         return
     if not args.session:
         parser.error("give a session directory, or --import <export>.json")
     if not args.session.is_dir():
         raise SystemExit(f"no such session: {args.session}")
-    run(args.session, args.port, args.relabel, not args.no_open, args.push)
+    detectors.check_session(args.session, detector)
+    run(args.session, args.port, args.relabel, not args.no_open, args.push, detector)
 
 
 if __name__ == "__main__":
