@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -619,7 +620,7 @@ def stub_pre_labeller(monkeypatch):
         if name == "dino":
             return dino(name, detector, device, threshold)
         look = lambda image: detect(None, None, image, device, threshold, "", 0)  # noqa: E731
-        return look, {"model": "stub", "threshold": 0.15}
+        return look, prelabel.describe(name, detector, threshold)
 
     monkeypatch.setattr(prelabel, "build", build)
     return seen
@@ -651,6 +652,8 @@ def half_triaged(tmp_path, profile, name):
     labels = tmp_path / profile.labelled / name / "labels.json"
     loaded = json.loads(labels.read_text())
     loaded["frames"] = loaded["frames"][:2]
+    # Drawn by the pre-labeller the profile has today: one drawn by another is drawn again.
+    loaded |= prelabel.describe(profile.prelabeller, profile) | {"prompt": profile.prompt}
     labels.write_text(json.dumps(loaded))
     return labels
 
@@ -742,9 +745,9 @@ def test_each_detector_has_its_pre_labeller():
 
 
 def test_agreed_keeps_the_proposals_the_other_model_also_has():
-    cap = ([100.0, 100.0, 140.0, 140.0], 0.4, "a bottle cap")
+    cap = ([100.0, 100.0, 160.0, 160.0], 0.4, "a bottle cap")
     slipper = ([300.0, 300.0, 500.0, 420.0], 0.6, "a bottle cap")
-    seen_too = ([104.0, 98.0, 142.0, 138.0], 0.06, "object")
+    seen_too = ([104.0, 98.0, 162.0, 158.0], 0.06, "object")
     elsewhere = ([700.0, 50.0, 740.0, 90.0], 0.9, "object")
     # The proposer's box and score are kept; the confirmer only has to be there.
     assert prelabel.agree([cap, slipper], [seen_too, elsewhere]) == [cap]
@@ -758,7 +761,7 @@ def test_agreed_keeps_the_proposals_the_other_model_also_has():
 def test_agreed_is_confirmed_by_the_detectors_own_model_once_there_is_one(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     built = []
-    box = ([100.0, 100.0, 140.0, 140.0], 0.4, "x")
+    box = ([100.0, 100.0, 160.0, 160.0], 0.4, "x")
 
     def model(kind):
         def make(*args, **kwargs):
@@ -804,3 +807,69 @@ def test_the_detectors_own_model_is_found_where_it_was_trained(tmp_path, monkeyp
     assist.parent.mkdir(parents=True)
     assist.touch()
     assert prelabel.own_model(OBJECT) == Path("runs/detect/object-assist/weights/best.pt")
+
+
+def test_a_tiny_box_is_agreed_on_more_easily_and_drawn_a_little_wider():
+    # A brick twenty pixels wide: the two models' boxes barely overlap, and that is enough.
+    brick = ([500.0, 400.0, 520.0, 418.0], 0.3, "a lego brick")
+    loosely = ([508.0, 404.0, 534.0, 430.0], 0.05, "object")
+    assert prelabel.iou(brick[0], loosely[0]) < prelabel.SAME
+    pad = prelabel.PAD
+    wider = [500.0 - pad, 400.0 - pad, 520.0 + pad, 418.0 + pad]
+    assert prelabel.agree([brick], [loosely]) == [(wider, 0.3, "a lego brick")]
+    assert prelabel.agree([brick], [([700.0, 400.0, 720.0, 420.0], 0.9, "object")]) == []
+    # The same slack is not given to a box of ordinary size.
+    pen = ([500.0, 400.0, 600.0, 430.0], 0.3, "a pen")
+    half_on = ([560.0, 400.0, 660.0, 430.0], 0.5, "object")
+    assert prelabel.agree([pen], [half_on]) == []
+
+
+def test_the_object_prompt_asks_for_bricks_and_toys():
+    assert "a lego brick" in OBJECT.prompt and "a small toy" in OBJECT.prompt
+    assert OBJECT.prompt.startswith("a bottle cap. a pen. a small object.")
+
+
+def test_a_changed_pre_labeller_redraws_only_the_frames_nobody_corrected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = stub_pre_labeller(monkeypatch)
+    raw = Path(OBJECT.raw) / OBJECT_SESSION
+    labels = half_triaged(tmp_path, OBJECT, OBJECT_SESSION)
+    review.ensure_prepared(raw, False, OBJECT)
+    assert len(seen) == 2
+
+    # One frame corrected, then a new prompt: the other three are drawn again, and only they.
+    reviewed = tmp_path / OBJECT.reviewed / OBJECT_SESSION
+    reviewed.mkdir(parents=True, exist_ok=True)
+    for old in reviewed.glob("*.txt"):
+        old.unlink()
+    (reviewed / "frame_00000.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+    assert review.corrected(raw, OBJECT) == {"frame_00000.jpg"}
+    before = json.loads(labels.read_text())["frames"]
+    newer = dataclasses.replace(OBJECT, prompt=OBJECT.prompt + " a marble.")
+    review.ensure_prepared(raw, False, newer)
+    assert len(seen) == 2 + 3
+    after = json.loads(labels.read_text())
+    assert after["prompt"] == newer.prompt
+    assert after["frames"][0] == before[0]
+    assert [record["frame"] for record in after["frames"]] == [r["frame"] for r in before]
+    assert (reviewed / "frame_00000.txt").read_text() == "0 0.5 0.5 0.1 0.1\n"
+
+    # And they are today's again: another run looks at nothing.
+    review.ensure_prepared(raw, False, newer)
+    assert len(seen) == 5
+
+
+def test_a_project_gives_up_only_uncorrected_tasks_whose_boxes_changed():
+    def task(frame, drawn, **more):
+        return {"meta": {"session": "s", "frame": frame, "drawn": drawn}, **more}
+
+    wanted = [task("a.jpg", "new"), task("b.jpg", "new"), task("c.jpg", "same"), task("d.jpg", "n")]
+    listing = [
+        task("a.jpg", "old", id=1, annotations=[]),
+        task("b.jpg", "old", id=2, annotations=[{"result": []}]),  # corrected: left alone
+        task("c.jpg", "same", id=3, annotations=[]),
+        {"meta": {"session": "s", "frame": "d.jpg"}, "id": 4},  # from before tasks said
+        task("gone.jpg", "old", id=5, annotations=[]),
+    ]
+    assert review.outdated(listing, wanted) == [(1, wanted[0]), (4, wanted[3])]
+    assert review.stamp([{"a": 1}]) == review.stamp([{"a": 1}]) != review.stamp([])

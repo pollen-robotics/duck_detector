@@ -189,6 +189,7 @@ def run(
     detector: Profile = DUCK,
     missing_only: bool = False,
     prelabeller: str | None = None,
+    redo: frozenset[str] | set[str] = frozenset(),
 ) -> int:
     """Pre-label a session. Returns the number of boxes drawn.
 
@@ -197,7 +198,8 @@ def run(
 
     `missing_only` is for a session whose selection grew after it was pre-labelled: the frames
     already in `labels.json` keep the boxes they have, which a person may be halfway through
-    correcting, and only the others are looked at.
+    correcting, and only the others are looked at. `redo` names frames to look at again all the
+    same: the ones nobody has corrected, when the pre-labeller has changed since.
     """
     from duck_detector.torchsetup import prepare_cuda
 
@@ -210,6 +212,7 @@ def run(
     labels_json = out / "labels.json"
     if missing_only and labels_json.exists():
         kept = {record["frame"]: record for record in json.loads(labels_json.read_text())["frames"]}
+    kept = {name: record for name, record in kept.items() if name not in redo}
     frames = [path for path in selected if path.name not in kept]
 
     from duck_detector import prelabel
@@ -246,9 +249,8 @@ def run(
     labels_json.write_text(
         json.dumps(
             {
-                "model": what["model"],
+                **what,
                 "prompt": detector.prompt,
-                "threshold": what["threshold"],
                 "frames": records,
             },
             indent=2,

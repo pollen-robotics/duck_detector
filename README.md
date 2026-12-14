@@ -181,8 +181,13 @@ sudo robotctl detector update object
   object` again, and the next `review` uses the new model. `--name object-assist` on that
   `train` keeps the pre-labeller's model apart from the one for robots, and is used first. `--pre-labeller dino` on `review` or
   `autolabel` asks for the old one. `scripts/prelabel_bench.py` scores any other candidate.
-- **The prompt** is `"a bottle cap. a pen. a small object."`, in `detectors.py`, with the box-size
-  cap (10 % of the frame). Both pre-labellers use it.
+- **The prompt** is `"a bottle cap. a pen. a small object. a lego brick. a toy brick. a small
+  toy."`, in `detectors.py`, with the box-size cap (10 % of the frame). Both pre-labellers use
+  it. A kind of object the pre-labeller misses is usually a phrase missing here.
+- **A changed pre-labeller redraws what nobody has corrected**: when the prompt, the trained
+  model or the rule is not the one a session's boxes were drawn with, the next `review` of it
+  draws them again on the frames with no reviewed label and replaces those tasks in the Label
+  Studio project. A corrected frame is never touched.
 - **Review shows every frame of an object session**, where a duck's is triaged to fifty. Triage
   keeps the sharpest, busiest frames: shelves and furniture, and a robot standing still sends the
   same one twenty times. What it drops is the blurred frames and the bare floor with a cap on it,

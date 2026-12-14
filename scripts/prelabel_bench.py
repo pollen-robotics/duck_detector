@@ -180,6 +180,7 @@ def table(args, detector) -> None:
                         float(options[0]),
                         float(extra.get("area", 1)),
                         float(extra.get("top", 0)),
+                        float(extra.get("sure", 9)),
                     )
                 )
             loaded = [load(detector, key, session) for key, *_ in parts]
@@ -191,12 +192,14 @@ def table(args, detector) -> None:
                     return None
                 kept = [
                     keep(found["frames"][frame], threshold, max_area, size, top)
-                    for found, (_, threshold, max_area, top) in zip(loaded, parts, strict=True)
+                    for found, (_, threshold, max_area, top, _) in zip(loaded, parts, strict=True)
                 ]
                 out = kept[0]
                 for other in kept[1:]:
                     out = merged(out, other, how)
-                return out
+                # `sure=T` on the first: its boxes from T up are kept whatever the others say.
+                sure = [box for box in kept[0] if box["score"] >= parts[0][4] and box not in out]
+                return out + sure
 
             total = score(detector, session, boxes_of)
             if total:

@@ -89,6 +89,31 @@ def selected(triage_json: Path) -> set[str]:
     return {f["frame"] for f in json.loads(triage_json.read_text())["frames"] if f["select"]}
 
 
+def corrected(session: Path, detector: Profile = DUCK) -> set[str]:
+    """The frames of a session somebody has corrected: the ones with a reviewed label."""
+    return {f"{label.stem}.jpg" for label in (detector.reviewed / session.name).glob("frame_*.txt")}
+
+
+def stamp(results: list) -> str:
+    """A short name for a set of pre-drawn boxes, kept on the task: how a project's task is known
+    to still carry the boxes the pre-labeller would draw today."""
+    return hashlib.sha1(json.dumps(results, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def outdated(listing: list, tasks: list) -> list[tuple[int, dict]]:
+    """`(id in the project, task as it should be)` for every task of a project that nobody has
+    corrected and whose pre-drawn boxes are not the ones in `tasks`."""
+    fresh = {where(task)[1]: task for task in tasks}
+    out = []
+    for task in listing:
+        frame = where(task)[1]
+        if task.get("annotations") or frame not in fresh:
+            continue
+        if (task.get("meta") or {}).get("drawn") != fresh[frame]["meta"]["drawn"]:
+            out.append((task["id"], fresh[frame]))
+    return out
+
+
 def ensure_prepared(
     session: Path, relabel: bool, detector: Profile = DUCK, prelabeller: str | None = None
 ) -> Path:
@@ -130,11 +155,26 @@ def ensure_prepared(
     labels = detector.labelled / session.name
     labels_json = labels / "labels.json"
     missing = 0
+    redo: set[str] = set()
     if labels_json.exists():
-        done = {record["frame"] for record in json.loads(labels_json.read_text())["frames"]}
+        from duck_detector import prelabel
+
+        was = json.loads(labels_json.read_text())
+        done = {record["frame"] for record in was["frames"]}
         missing = len(selected(triage_json) - done)
-    if relabel or not labels_json.exists() or missing:
-        if missing and not relabel:
+        # Boxes drawn by another pre-labeller than today's (a new prompt, a newly trained model)
+        # are drawn again on the frames nobody has corrected. A corrected frame is never touched.
+        now = prelabel.describe(prelabeller or detector.prelabeller, detector)
+        now["prompt"] = detector.prompt
+        if any(was.get(key) != value for key, value in now.items()):
+            redo = done - corrected(session, detector)
+    if relabel or not labels_json.exists() or missing or redo:
+        if redo and not relabel:
+            print(
+                f"== pre-label: the pre-labeller has changed; drawing again the {len(redo)} "
+                "frames not corrected yet (the slow step)"
+            )
+        elif missing and not relabel:
             print(f"== pre-label: {missing} frames have no boxes yet (the slow step)")
         else:
             print("== pre-label: drawing the first boxes (the slow step)")
@@ -147,6 +187,7 @@ def ensure_prepared(
             detector=detector,
             missing_only=not relabel,
             prelabeller=prelabeller,
+            redo=redo,
         )
 
     return prepare(session, labels, detector)
@@ -202,7 +243,11 @@ def prepare(session: Path, labels: Path, detector: Profile = DUCK) -> Path:
         tasks.append(
             {
                 "data": {"image": local_files_url(frame, detector)},
-                "meta": {"session": session.name, "frame": frame.name},
+                "meta": {
+                    "session": session.name,
+                    "frame": frame.name,
+                    "drawn": stamp(results),
+                },
                 "predictions": [{"model_version": model, "result": results}] if results else [],
             }
         )
@@ -315,6 +360,7 @@ class Client:
                 "Content-Type",
                 "application/x-www-form-urlencoded" if form else "application/json",
             )
+        if method != "GET":
             request.add_header("X-CSRFToken", self._cookie("csrftoken"))
         try:
             with self.opener.open(request, timeout=300) as answer:
@@ -396,13 +442,19 @@ class Client:
         body = tasks.read_bytes() if isinstance(tasks, Path) else json.dumps(tasks).encode()
         return self._call("POST", f"/api/projects/{project}/import", body)
 
-    def frames(self, project: int) -> set[str]:
-        """The frames the project already has a task for, reviewed or not."""
+    def tasks(self, project: int) -> list:
+        """Every task of the project, corrected or not."""
         # Without `download_all_tasks` the export is only the tasks somebody annotated.
-        listing = self._call(
+        return self._call(
             "GET", f"/api/projects/{project}/export?exportType=JSON&download_all_tasks=true"
         )
-        return {frame for _, frame in map(where, listing) if frame}
+
+    def frames(self, project: int) -> set[str]:
+        """The frames the project already has a task for, reviewed or not."""
+        return {frame for _, frame in map(where, self.tasks(project)) if frame}
+
+    def delete_task(self, task: int) -> None:
+        self._call("DELETE", f"/api/tasks/{task}")
 
     def export(self, project: int) -> list:
         return self._call("GET", f"/api/projects/{project}/export?exportType=JSON")
@@ -513,7 +565,15 @@ def run(
         if existing:
             # A session whose selection grew since: the frames the project lacks are added, and
             # the tasks it holds, with whatever was corrected in them, are not touched.
-            new = absent(json.loads(tasks.read_text()), client.frames(project))
+            wanted = json.loads(tasks.read_text())
+            # Tasks nobody has corrected, with boxes from a pre-labeller since replaced: taken
+            # out and put back with today's. A corrected task is not looked at.
+            stale = outdated(client.tasks(project), wanted)
+            for task, _ in stale:
+                client.delete_task(task)
+            if stale:
+                print(f"== {len(stale)} frames not corrected yet get the boxes drawn since")
+            new = absent(wanted, client.frames(project))
             if new:
                 result = client.import_tasks(project, new)
                 print(

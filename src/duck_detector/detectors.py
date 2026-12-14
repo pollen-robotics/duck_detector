@@ -144,7 +144,11 @@ DUCK_PROMPT = "a small robot. a toy robot."
 #   bottle cap at 0.7 and the sofa one at 0.4. It stays because the cap is the object that matters.
 #
 # What did help is in the profile's two numbers below, not in the words.
-OBJECT_PROMPT = "a bottle cap. a pen. a small object."
+#
+# The three brick and toy phrases came with the first session of LEGO bricks: OWLv2 asked for the
+# first three alone boxed hardly any of them, 15 to 45 pixels wide, and asked for these as well it
+# boxes nearly all. On the sessions without a brick they change nothing.
+OBJECT_PROMPT = "a bottle cap. a pen. a small object. a lego brick. a toy brick. a small toy."
 
 # 0.25, where the duck's is 0.30: on the same 12 frames the objects found went from 27 of 37 to
 # about 35, for about a dozen more boxes to delete (a second, looser box round a thing already

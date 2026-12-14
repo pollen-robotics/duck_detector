@@ -55,8 +55,17 @@ DINO_PROPOSES = 0.25
 OWL_CONFIRMS = 0.15
 MODEL_CONFIRMS = 0.05
 
-# Two boxes are of the same thing from this overlap up.
+# Two boxes are of the same thing from this overlap up...
 SAME = 0.5
+# ...unless the proposed one is under `SMALL` pixels on its longer side. Two models' boxes on a
+# thing twenty pixels wide are a few pixels apart and overlap little, so there any real overlap
+# counts; and OWLv2 draws such a box on the thing's very edge, where a person leaves a margin, so
+# it is given `PAD` pixels all round. On the first session of LEGO bricks the boxes that needed
+# nothing went from 33 % of the bricks to 80 %, for one more box to delete per 40 frames on the
+# sessions before it.
+SMALL = 48
+SAME_SMALL = 0.1
+PAD = 2
 
 Found = list[tuple[list[float], float, str]]
 
@@ -70,9 +79,15 @@ def iou(a: list[float], b: list[float]) -> float:
 
 def agree(proposed: Found, confirmed: Found) -> Found:
     """The proposed boxes that the other model also has a box on."""
-    return [
-        found for found in proposed if any(iou(found[0], other[0]) >= SAME for other in confirmed)
-    ]
+    kept = []
+    for box, score, label in proposed:
+        small = max(box[2] - box[0], box[3] - box[1]) < SMALL
+        if not any(iou(box, other[0]) >= (SAME_SMALL if small else SAME) for other in confirmed):
+            continue
+        if small:
+            box = [box[0] - PAD, box[1] - PAD, box[2] + PAD, box[3] + PAD]
+        kept.append((box, score, label))
+    return kept
 
 
 def small(found: Found, image: Image.Image, max_area: float) -> Found:
@@ -162,11 +177,33 @@ def own_model(detector: Profile) -> Path | None:
 # ── the pre-labellers ────────────────────────────────────────────────────────
 
 
-def build(name: str, detector: Profile, device: str, threshold: float | None = None):
-    """`(look, what)`: the pre-labeller called `name` for this detector, and a description of it
-    for `labels.json`. `threshold` overrides the proposer's."""
+MATCH = f"overlap {SAME}, {SAME_SMALL} and {PAD} px wider under {SMALL} px"
+
+
+def describe(name: str, detector: Profile, threshold: float | None = None) -> dict:
+    """What the pre-labeller called `name` is made of, as `labels.json` records it: enough to tell
+    whether a session's pre-labels are this one's. No model is loaded."""
     if name == "dino":
         threshold = detector.threshold if threshold is None else threshold
+        return {"model": autolabel.MODEL, "threshold": threshold}
+    if name != "agreed":
+        raise SystemExit(f"no pre-labeller called {name!r}; there is {', '.join(NAMES)}")
+    weights = own_model(detector)
+    if weights is not None:
+        threshold = OWL_PROPOSES if threshold is None else threshold
+        model = f"{OWL} agreed with {weights}"
+    else:
+        threshold = DINO_PROPOSES if threshold is None else threshold
+        model = f"{DINO_BASE} agreed with {OWL}"
+    return {"model": model, "threshold": threshold, "match": MATCH}
+
+
+def build(name: str, detector: Profile, device: str, threshold: float | None = None):
+    """`(look, what)`: the pre-labeller called `name` for this detector, and `describe`'s account
+    of it. `threshold` overrides the proposer's."""
+    what = describe(name, detector, threshold)
+    threshold = what["threshold"]
+    if name == "dino":
         processor, model = autolabel.load(device)
 
         def look(image: Image.Image) -> Found:
@@ -174,22 +211,15 @@ def build(name: str, detector: Profile, device: str, threshold: float | None = N
                 processor, model, image, device, threshold, detector.prompt, detector.max_area
             )
 
-        return look, {"model": autolabel.MODEL, "threshold": threshold}
-
-    if name != "agreed":
-        raise SystemExit(f"no pre-labeller called {name!r}; there is {', '.join(NAMES)}")
+        return look, what
 
     weights = own_model(detector)
     if weights is not None:
-        threshold = OWL_PROPOSES if threshold is None else threshold
         proposes = owlv2(device, detector.prompt, threshold)
         confirms = trained(weights, MODEL_CONFIRMS, label=detector.label)
-        what = {"model": f"{OWL} agreed with {weights}", "threshold": threshold}
     else:
-        threshold = DINO_PROPOSES if threshold is None else threshold
         proposes = grounding_dino(device, detector.prompt, threshold)
         confirms = owlv2(device, detector.prompt, OWL_CONFIRMS)
-        what = {"model": f"{DINO_BASE} agreed with {OWL}", "threshold": threshold}
 
     def look(image: Image.Image) -> Found:
         return agree(small(proposes(image), image, detector.max_area), confirms(image))
