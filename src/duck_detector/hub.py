@@ -18,22 +18,27 @@ may have labelled, and labels name frames by file. Corrections are the one thing
 they change by session, so `reviewed/<session>/` is replaced as a unit.
 
 `DUCK_DATASET_REPO` and `DUCK_MODEL_REPO` override the repo names, for a fork or a scratch account.
+
+Everything above is the duck's. Another detector (`detectors.py`) has the same two repos under its
+own name and the same layout inside them, and every function here takes the profile to work on;
+without one it is the duck's, as it always was.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
-DATASET_REPO = os.environ.get(
-    "DUCK_DATASET_REPO", "pollen-robotics/microduck-duck-detector-dataset"
-)
-MODEL_REPO = os.environ.get("DUCK_MODEL_REPO", "pollen-robotics/microduck-duck-detector")
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
 
-DATASETS = Path("datasets")
+# The duck's, kept under their old names for whoever imports them.
+DATASET_REPO = DUCK.dataset_repo
+MODEL_REPO = DUCK.model_repo
+
+DATASETS = DUCK.root
 # What of `datasets/` is data rather than scratch, in the order it is produced.
 KINDS = ("raw", "labelled", "reviewed")
 
@@ -41,7 +46,7 @@ WEIGHTS = Path("weights")
 # The names on the Hub, and what the robot downloads: `<stem>.rknn` and `<stem>.onnx`. The robot
 # derives the stem from the detector's name (`duck` → `duck_detect`), so another detector pushed
 # from here (`scripts/person_onnx.py`) passes `--stem person_detect` with its own `--repo`.
-MODEL_STEM = "duck_detect"
+MODEL_STEM = DUCK.stem
 MODEL_FILES = ("best.pt", "best.onnx", "best.rknn")
 RUN_FILES = ("summary.json", "build.json", "results.csv", "args.yaml")
 # Derived, for looking at rather than for training, and never pushed: the Hub's dataset viewer
@@ -92,8 +97,9 @@ def session_record(session: str, root: Path = DATASETS) -> dict[str, Any]:
 def push_sessions(
     sessions: list[str] | None = None,
     *,
-    repo: str = DATASET_REPO,
-    root: Path = DATASETS,
+    detector: Profile = DUCK,
+    repo: str | None = None,
+    root: Path | None = None,
     private: bool = True,
     force: bool = False,
 ) -> list[str]:
@@ -104,9 +110,16 @@ def push_sessions(
     """
     from huggingface_hub import CommitOperationAdd, CommitOperationDelete
 
+    repo = repo or detector.dataset_repo
+    root = root or detector.root
     wanted = sessions or local_sessions(root)
     if not wanted:
         raise SystemExit(f"no sessions under {root / 'raw'}")
+    # Before anything is created or sent: one detector's session in another's repo is a mistake
+    # that every later pull would copy onto somebody else's disk.
+    for session in wanted:
+        if (root / "raw" / session).is_dir():
+            detectors.check_session(root / "raw" / session, detector)
     ensure_repo(repo, "dataset", private=private)
     on_hub = hub_files(repo)
     hf = api()
@@ -146,7 +159,7 @@ def push_sessions(
 
     # The card last, from everything now local — after a pull, that is everything there is.
     hf.upload_file(
-        path_or_fileobj=dataset_card(root, repo).encode(),
+        path_or_fileobj=dataset_card(root, repo, detector).encode(),
         path_in_repo="README.md",
         repo_id=repo,
         repo_type="dataset",
@@ -159,11 +172,15 @@ def push_sessions(
 def pull_sessions(
     sessions: list[str] | None = None,
     *,
-    repo: str = DATASET_REPO,
-    root: Path = DATASETS,
+    detector: Profile = DUCK,
+    repo: str | None = None,
+    root: Path | None = None,
 ) -> Path:
     """Bring sessions down into `datasets/`, in the same layout, only what is missing or changed."""
     from huggingface_hub import snapshot_download
+
+    repo = repo or detector.dataset_repo
+    root = root or detector.root
 
     patterns = (
         [f"{kind}/{session}/*" for session in sessions for kind in KINDS]
@@ -177,7 +194,7 @@ def pull_sessions(
     return Path(path)
 
 
-def dataset_card(root: Path, repo: str) -> str:
+def dataset_card(root: Path, repo: str, detector: Profile = DUCK) -> str:
     """A README for the dataset repo, with the sessions table regenerated from `session.json`."""
     rows = []
     for session in local_sessions(root):
@@ -189,6 +206,9 @@ def dataset_card(root: Path, repo: str) -> str:
             f"{'yes' if labelled else ''} | {record.get('note', '')} |"
         )
     table = "\n".join(rows) if rows else "| — | | | | | | |"
+    label = detector.label
+    pull = f"uv run dataset pull{detector.flag} ".ljust(29)
+    push = f"uv run dataset push{detector.flag} ".ljust(29)
     return f"""---
 license: apache-2.0
 task_categories:
@@ -196,7 +216,7 @@ task_categories:
 tags:
   - robotics
   - microduck
-pretty_name: Microduck duck detector
+pretty_name: Microduck {detector.name} detector
 configs:
   - config_name: frames
     data_files:
@@ -204,13 +224,13 @@ configs:
         path: raw/*/frame_*.jpg
 ---
 
-# Microducks, seen by a Microduck
+# {detector.heading}
 
 Frames from a Microduck's own camera — a wide lens 20 cm off the floor, turned upright by the
-robot before anything sees it — with bounding boxes on the other Microducks in view. One class,
-`duck`. Captured, labelled and trained with
+robot before anything sees it — with bounding boxes on {detector.boxes_on}. One class,
+`{detector.label}`. Captured, labelled and trained with
 [pollen-robotics/duck_detector](https://github.com/pollen-robotics/duck_detector); the model that
-comes out of it is [`{MODEL_REPO}`](https://huggingface.co/{MODEL_REPO}).
+comes out of it is [`{detector.model_repo}`](https://huggingface.co/{detector.model_repo}).
 
 ## Layout
 
@@ -220,8 +240,8 @@ labelled/<session>/frame_*.txt    labels.json     the pre-labeller's boxes (Grou
 reviewed/<session>/frame_*.txt                    what a person corrected — the training labels
 ```
 
-Labels are YOLO format: `class cx cy w h`, normalised. An empty file is a frame with no duck in
-it, kept on purpose — a detector that has never seen an empty room finds ducks in curtains.
+Labels are YOLO format: `class cx cy w h`, normalised. An empty file is a frame with no {label} in
+it, kept on purpose — a detector that has never seen {detector.false_find}.
 
 **Sessions are the unit.** Frames arrive at 2 Hz, so consecutive frames are near-copies; anything
 that splits this data splits it by session, never by frame.
@@ -233,8 +253,8 @@ that splits this data splits it by session, never by frame.
 {table}
 
 ```bash
-uv run dataset pull          # everything, into datasets/
-uv run dataset push          # every local session the Hub does not have yet
+{pull}# everything, into {detector.root}/
+{push}# every local session the Hub does not have yet
 ```
 """
 
@@ -246,9 +266,10 @@ def push_model(
     run: Path,
     *,
     tag: str | None = None,
-    repo: str = MODEL_REPO,
+    detector: Profile = DUCK,
+    repo: str | None = None,
     private: bool = True,
-    stem: str = MODEL_STEM,
+    stem: str | None = None,
 ) -> str:
     """Upload a training run's weights under the fixed names, and tag the commit after the run.
 
@@ -258,6 +279,8 @@ def push_model(
     """
     from huggingface_hub import CommitOperationAdd
 
+    repo = repo or detector.model_repo
+    stem = stem or detector.stem
     weights = run / "weights"
     found = [weights / name for name in MODEL_FILES if (weights / name).exists()]
     if not found:
@@ -265,7 +288,7 @@ def push_model(
     tag = tag or run.name
     if not is_version(tag):
         print(
-            f"== {tag!r} is not a version tag, so `robotctl duck-detector update` never picks it "
+            f"== {tag!r} is not a version tag, so `{detector.update}` never picks it "
             "on its own (only with --version). --tag v<N> for a model meant for robots.",
             file=sys.stderr,
         )
@@ -296,7 +319,7 @@ def push_model(
     card = (
         (run / "README.md").read_text()
         if (run / "README.md").exists()
-        else model_card(tag, summary, found)
+        else model_card(tag, summary, found, detector)
     )
     operations.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=card.encode()))
     message = f"{tag}: {', '.join(p.name for p in found)}"
@@ -321,12 +344,16 @@ def is_version(tag: str) -> bool:
 def pull_model(
     *,
     revision: str | None = None,
-    repo: str = MODEL_REPO,
+    detector: Profile = DUCK,
+    repo: str | None = None,
     into: Path = WEIGHTS,
-    stem: str = MODEL_STEM,
+    stem: str | None = None,
 ) -> list[Path]:
     """The current detector (or a tagged one) into `weights/`, every format the Hub has."""
     from huggingface_hub import hf_hub_download, list_repo_files
+
+    repo = repo or detector.model_repo
+    stem = stem or detector.stem
 
     into.mkdir(parents=True, exist_ok=True)
     names = [f for f in list_repo_files(repo, revision=revision) if f.startswith(f"{stem}.")]
@@ -340,7 +367,9 @@ def pull_model(
     return paths
 
 
-def model_card(tag: str, summary: dict[str, Any], files: list[Path]) -> str:
+def model_card(
+    tag: str, summary: dict[str, Any], files: list[Path], detector: Profile = DUCK
+) -> str:
     sessions = summary.get("sessions") or []
     val = set(summary.get("val_sessions") or [])
     trained_on = (
@@ -351,7 +380,9 @@ def model_card(tag: str, summary: dict[str, Any], files: list[Path]) -> str:
     metrics = "\n".join(
         f"| {k} | {v} |" for k, v in summary.items() if k not in ("run", "sessions", "val_sessions")
     )
-    formats = ", ".join(f"`{MODEL_STEM}{p.suffix}`" for p in files)
+    formats = ", ".join(f"`{detector.stem}{p.suffix}`" for p in files)
+    data = detector.dataset_repo
+    pull = f"uv run model pull{detector.flag} ".ljust(34)
     return f"""---
 license: apache-2.0
 library_name: ultralytics
@@ -362,19 +393,19 @@ tags:
   - yolo
   - rknn
 datasets:
-  - {DATASET_REPO}
+  - {detector.dataset_repo}
 ---
 
-# Microduck duck detector
+# Microduck {detector.name} detector
 
-Finds other Microducks in a Microduck's camera. One class, `duck`, 320×320 letterboxed input,
+{detector.finds} One class, `{detector.label}`, 320×320 letterboxed input,
 2100 candidate boxes out; trained with
 [pollen-robotics/duck_detector](https://github.com/pollen-robotics/duck_detector) on
-[`{DATASET_REPO}`](https://huggingface.co/datasets/{DATASET_REPO}) and run on the robot by
+[`{data}`](https://huggingface.co/datasets/{data}) and run on the robot by
 `duck-detect` in [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
 
 Current run: **`{tag}`** — {formats}. Every run is a git tag on this repo; `main` is the latest,
-and a robot installs the newest version-shaped tag (`v2`, …) with `robotctl duck-detector update`.
+and a robot installs the newest version-shaped tag (`v2`, …) with `{detector.update}`.
 
 | metric | value |
 |---|---|
@@ -384,13 +415,13 @@ Trained on these sessions of the dataset, whole sessions held out for validation
 
 {trained_on}
 
-`duck_detect.rknn` is INT8 for the RK3566's NPU, quantised against real frames; `.onnx` is the
+`{detector.stem}.rknn` is INT8 for the RK3566's NPU, quantised against real frames; `.onnx` is the
 float model it came from (static shapes, opset 12), and `.pt` is the ultralytics checkpoint.
 **The int8 output carries its own scale**, so a confidence threshold has to be set against the
 RKNN, not inherited from the float model.
 
 ```bash
-uv run model pull                 # weights/duck_detect.* from main
-uv run model pull --revision {tag}
+{pull}# weights/{detector.stem}.* from main
+uv run model pull{detector.flag} --revision {tag}
 ```
 """
