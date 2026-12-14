@@ -55,6 +55,10 @@ class Profile:
     # covering more than `max_area` of the frame is the room and is dropped.
     threshold: float = 0.30
     max_area: float = 0.45
+    # What `review` puts in front of a person: the `want` frames with most in them and
+    # `negatives` of the rest, as `triage` ranks them. `None` is every frame.
+    triage_want: int | None = 40
+    triage_negatives: int = 10
 
     @property
     def raw(self) -> Path:
@@ -186,6 +190,12 @@ OBJECT = Profile(
     false_find="an empty floor finds objects in every scuff and shadow",
     threshold=OBJECT_THRESHOLD,
     max_area=OBJECT_MAX_AREA,
+    # Every frame. Triage ranks by edge content, which keeps shelves, furniture and twenty copies
+    # of the view from a robot standing still, and drops the blurred frames and the bare floor
+    # with a cap on it: the ones this detector is for. On the first two sessions half of what it
+    # dropped had two objects or more in it. What cannot be labelled is skipped in Label Studio.
+    triage_want=None,
+    triage_negatives=0,
 )
 
 PROFILES = {profile.name: profile for profile in (DUCK, OBJECT)}

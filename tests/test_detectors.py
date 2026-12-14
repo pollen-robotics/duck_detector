@@ -593,3 +593,102 @@ def test_quantisation_calibrates_against_the_detectors_own_frames():
     )
     args, _ = to_rknn.arguments(["best.onnx", "--detector", "object", "--raw", "elsewhere"])
     assert str(args.raw) == "elsewhere"
+
+
+# ── what review shows, and a review picked up again ──────────────────────────
+
+
+def stub_pre_labeller(monkeypatch):
+    """Grounding DINO, replaced by something that counts the frames it was shown and boxes each
+    as `new`."""
+    seen = []
+
+    def detect(processor, model, image, device, threshold, prompt, max_area):
+        seen.append(image.size)
+        return [([100.0, 100.0, 150.0, 150.0], 0.5, "new")]
+
+    monkeypatch.setattr(torchsetup, "prepare_cuda", lambda **k: "cpu")
+    monkeypatch.setattr(autolabel, "load", lambda device: (None, None))
+    monkeypatch.setattr(autolabel, "detect", detect)
+    return seen
+
+
+def test_the_duck_is_triaged_to_fifty_and_the_object_keeps_every_frame(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    stub_pre_labeller(monkeypatch)
+    assert (DUCK.triage_want, DUCK.triage_negatives) == (40, 10)
+    assert (OBJECT.triage_want, OBJECT.triage_negatives) == (None, 0)
+
+    for profile, name, shown in ((DUCK, DUCK_SESSION, 50), (OBJECT, OBJECT_SESSION, 60)):
+        raw = make_session(tmp_path, profile, name, frames=60)
+        (tmp_path / profile.labelled / name / "labels.json").unlink()
+        tasks = review.ensure_prepared(Path(profile.raw) / name, False, profile)
+        assert len(json.loads(tasks.read_text())) == shown
+        triage = json.loads((raw / "triage.json").read_text())
+        assert sum(frame["select"] for frame in triage["frames"]) == shown
+
+
+def half_triaged(tmp_path, profile, name):
+    """A session triaged to its first two frames of four, and pre-labelled for those two."""
+    raw = make_session(tmp_path, profile, name, frames=4)
+    frames = [
+        {"frame": f"frame_{i:05d}.jpg", "sharpness": 1, "content": 1, "select": i < 2, "reason": ""}
+        for i in range(4)
+    ]
+    (raw / "triage.json").write_text(json.dumps({"want": 2, "negatives": 0, "frames": frames}))
+    labels = tmp_path / profile.labelled / name / "labels.json"
+    loaded = json.loads(labels.read_text())
+    loaded["frames"] = loaded["frames"][:2]
+    labels.write_text(json.dumps(loaded))
+    return labels
+
+
+def test_an_object_review_picked_up_again_gets_the_frames_it_did_not_have(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = stub_pre_labeller(monkeypatch)
+    labels = half_triaged(tmp_path, OBJECT, OBJECT_SESSION)
+    before = json.loads(labels.read_text())["frames"]
+
+    tasks = review.ensure_prepared(Path(OBJECT.raw) / OBJECT_SESSION, False, OBJECT)
+
+    # Only the two new frames went to the pre-labeller; the two done keep the boxes they had.
+    assert len(seen) == 2
+    after = json.loads(labels.read_text())["frames"]
+    assert after[:2] == before
+    assert [record["boxes"][0].get("label") for record in after] == [None, None, "new", "new"]
+    assert [record["frame"] for record in after] == [f"frame_{i:05d}.jpg" for i in range(4)]
+    tasks = json.loads(tasks.read_text())
+    assert len(tasks) == 4
+
+    # And the project is given the frames it lacks, not the ones it holds.
+    held = {review.where(task)[1] for task in tasks[:2]}
+    assert [review.where(t)[1] for t in review.absent(tasks, held)] == [
+        "frame_00002.jpg",
+        "frame_00003.jpg",
+    ]
+    assert review.absent(tasks, {review.where(task)[1] for task in tasks}) == []
+
+    # A second run has nothing left to do.
+    review.ensure_prepared(Path(OBJECT.raw) / OBJECT_SESSION, False, OBJECT)
+    assert len(seen) == 2
+
+
+def test_a_duck_session_already_triaged_is_left_as_it_was(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = stub_pre_labeller(monkeypatch)
+    half_triaged(tmp_path, DUCK, DUCK_SESSION)
+    raw = tmp_path / DUCK.raw / DUCK_SESSION
+    before = (raw / "triage.json").read_text()
+
+    tasks = review.ensure_prepared(Path(DUCK.raw) / DUCK_SESSION, False, DUCK)
+
+    assert (raw / "triage.json").read_text() == before
+    assert seen == []
+    assert len(json.loads(tasks.read_text())) == 2
+
+
+def test_a_task_that_lost_its_meta_is_still_known_by_its_image():
+    task = {"data": {"image": "/data/local-files/?d=raw/some_session/frame_00007.jpg"}}
+    assert review.where(task) == ("some_session", "frame_00007.jpg")
+    assert review.where({"meta": {"session": "s", "frame": "f.jpg"}}) == ("s", "f.jpg")
+    assert review.where({"data": {}}) == (None, None)

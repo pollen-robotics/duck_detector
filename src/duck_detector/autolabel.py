@@ -187,20 +187,31 @@ def run(
     limit: int = 0,
     make_sheet: bool = False,
     detector: Profile = DUCK,
+    missing_only: bool = False,
 ) -> int:
     """Pre-label a session. Returns the number of boxes drawn.
 
     Split out from `main` so `review` can do this itself: one command from a raw session to a
     browser ready to correct beats four commands in the right order.
+
+    `missing_only` is for a session whose selection grew after it was pre-labelled: the frames
+    already in `labels.json` keep the boxes they have, which a person may be halfway through
+    correcting, and only the others are looked at.
     """
     from duck_detector.torchsetup import prepare_cuda
 
     if threshold is None:
         threshold = detector.threshold
-    frames = selected_frames(session, use_all)
+    selected = selected_frames(session, use_all)
     if limit:
-        frames = frames[:limit]
+        selected = selected[:limit]
     out.mkdir(parents=True, exist_ok=True)
+
+    kept: dict[str, dict] = {}
+    labels_json = out / "labels.json"
+    if missing_only and labels_json.exists():
+        kept = {record["frame"]: record for record in json.loads(labels_json.read_text())["frames"]}
+    frames = [path for path in selected if path.name not in kept]
 
     device = prepare_cuda(mps=True)
     print(f"{MODEL} on {device}: {len(frames)} frames, threshold {threshold}")
@@ -208,7 +219,8 @@ def run(
         print(f"prompt: {detector.prompt!r}")
     processor, model = load(device)
 
-    records, rows, boxes_total = [], [], 0
+    drawn: dict[str, dict] = {}
+    boxes_total = 0
     for path in frames:
         image = Image.open(path).convert("RGB")
         found = detect(
@@ -218,18 +230,21 @@ def run(
         (out / f"{path.stem}.txt").write_text(
             "".join(to_yolo(box, image.width, image.height) + "\n" for box, _, _ in found)
         )
-        records.append(
-            {
-                "frame": path.name,
-                "boxes": [
-                    {"box": box, "score": round(score, 3), "label": label}
-                    for box, score, label in found
-                ],
-            }
-        )
-        rows.append((path, found))
+        drawn[path.name] = {
+            "frame": path.name,
+            "boxes": [
+                {"box": box, "score": round(score, 3), "label": label}
+                for box, score, label in found
+            ],
+        }
 
-    (out / "labels.json").write_text(
+    # In the selection's order, the kept ones as they were.
+    records = [kept.get(path.name) or drawn[path.name] for path in selected]
+    rows = [
+        (path, [(box["box"], box["score"], box.get("label", "")) for box in record["boxes"]])
+        for path, record in zip(selected, records, strict=True)
+    ]
+    labels_json.write_text(
         json.dumps(
             {
                 "model": MODEL,
@@ -241,7 +256,7 @@ def run(
         )
         + "\n"
     )
-    (out / "images.txt").write_text("".join(f"{p}\n" for p in frames))
+    (out / "images.txt").write_text("".join(f"{p}\n" for p in selected))
     print(f"{boxes_total} boxes over {len(frames)} frames → {out}")
 
     if make_sheet:

@@ -84,6 +84,11 @@ def local_files_url(path: Path, detector: Profile = DUCK) -> str:
     return f"/data/local-files/?d={path.resolve().relative_to(root)}"
 
 
+def selected(triage_json: Path) -> set[str]:
+    """The frames a `triage.json` picked."""
+    return {f["frame"] for f in json.loads(triage_json.read_text())["frames"] if f["select"]}
+
+
 def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> Path:
     """Triage and pre-label the session if that has not happened, then write the tasks.
 
@@ -92,21 +97,45 @@ def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> P
     """
     from duck_detector import autolabel, triage
 
+    frames = len(list(session.glob("frame_*.jpg")))
+    want = frames if detector.triage_want is None else detector.triage_want
+    negatives = detector.triage_negatives
     triage_json = session / "triage.json"
-    if not triage_json.exists():
-        print("== triage: ranking the frames (most of a session is blurred floor)")
-        scored = triage.triage(session, want=40, negatives=10)
+    # A detector that keeps every frame also widens a selection made before it did: a session
+    # triaged to fifty and half reviewed gets the rest, and loses nothing. One that keeps a
+    # sample leaves an existing selection alone, as it always did.
+    narrower = (
+        detector.triage_want is None
+        and triage_json.exists()
+        and len(selected(triage_json)) < frames
+    )
+    if narrower or not triage_json.exists():
+        if detector.triage_want is None:
+            print(
+                f"== triage: keeping every frame ({frames}), as the {detector.name} detector does"
+            )
+        else:
+            print("== triage: ranking the frames (most of a session is blurred floor)")
+        scored = triage.triage(session, want=want, negatives=negatives)
         triage_json.write_text(
             json.dumps(
-                {"want": 40, "negatives": 10, "frames": [s.__dict__ for s in scored]},
+                {"want": want, "negatives": negatives, "frames": [s.__dict__ for s in scored]},
                 indent=2,
             )
             + "\n"
         )
 
     labels = detector.labelled / session.name
-    if relabel or not (labels / "labels.json").exists():
-        print("== pre-label: drawing the first boxes (the slow step)")
+    labels_json = labels / "labels.json"
+    missing = 0
+    if labels_json.exists():
+        done = {record["frame"] for record in json.loads(labels_json.read_text())["frames"]}
+        missing = len(selected(triage_json) - done)
+    if relabel or not labels_json.exists() or missing:
+        if missing and not relabel:
+            print(f"== pre-label: {missing} frames have no boxes yet (the slow step)")
+        else:
+            print("== pre-label: drawing the first boxes (the slow step)")
         autolabel.run(
             session,
             labels,
@@ -115,6 +144,7 @@ def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> P
             limit=0,
             make_sheet=True,
             detector=detector,
+            missing_only=not relabel,
         )
 
     return prepare(session, labels, detector)
@@ -134,7 +164,7 @@ def prepare(session: Path, labels: Path, detector: Profile = DUCK) -> Path:
 
     triage_json = session / "triage.json"
     if triage_json.exists():
-        wanted = {f["frame"] for f in json.loads(triage_json.read_text())["frames"] if f["select"]}
+        wanted = selected(triage_json)
     else:
         wanted = {p.name for p in session.glob("frame_*.jpg")}
 
@@ -360,14 +390,43 @@ class Client:
             ).encode(),
         )
 
-    def import_tasks(self, project: int, tasks: Path) -> dict:
-        return self._call("POST", f"/api/projects/{project}/import", tasks.read_bytes())
+    def import_tasks(self, project: int, tasks: Path | list) -> dict:
+        body = tasks.read_bytes() if isinstance(tasks, Path) else json.dumps(tasks).encode()
+        return self._call("POST", f"/api/projects/{project}/import", body)
+
+    def frames(self, project: int) -> set[str]:
+        """The frames the project already has a task for, reviewed or not."""
+        # Without `download_all_tasks` the export is only the tasks somebody annotated.
+        listing = self._call(
+            "GET", f"/api/projects/{project}/export?exportType=JSON&download_all_tasks=true"
+        )
+        return {frame for _, frame in map(where, listing) if frame}
 
     def export(self, project: int) -> list:
         return self._call("GET", f"/api/projects/{project}/export?exportType=JSON")
 
 
 # ── the corrections, coming back ──────────────────────────────────────────────
+
+
+def where(task: dict, session_name: str | None = None) -> tuple[str | None, str | None]:
+    """The session and frame a task is of, or `None` for what it does not say."""
+    meta = task.get("meta") or {}
+    session = meta.get("session") or session_name
+    frame = meta.get("frame")
+    if not frame:
+        # Fall back to the image path, for a task list that lost its meta on the way through.
+        image = task.get("data", {}).get("image", "")
+        parts = Path(urllib.parse.unquote(image.split("?d=")[-1])).parts
+        if len(parts) < 2:
+            return session, None
+        session, frame = session or parts[-2], parts[-1]
+    return session, frame
+
+
+def absent(tasks: list, present: set[str]) -> list:
+    """The tasks whose frame a project does not have yet."""
+    return [task for task in tasks if where(task)[1] not in present]
 
 
 def write_labels(
@@ -380,17 +439,8 @@ def write_labels(
     """
     written = boxes = 0
     for task in tasks:
-        meta = task.get("meta") or {}
-        session = meta.get("session") or session_name
-        frame = meta.get("frame")
-        if not frame:
-            # Fall back to the image path, for a task list that lost its meta on the way through.
-            image = task.get("data", {}).get("image", "")
-            parts = Path(urllib.parse.unquote(image.split("?d=")[-1])).parts
-            if len(parts) < 2:
-                continue
-            session, frame = session or parts[-2], parts[-1]
-        if not session:
+        session, frame = where(task, session_name)
+        if not session or not frame:
             continue
 
         annotations = [a for a in task.get("annotations", []) if not a.get("was_cancelled")]
@@ -458,7 +508,17 @@ def run(
         project, existing = client.project(session.name, label_config(detector))
         client.ensure_local_storage(project, detector.raw)
         if existing:
-            print(f"== project {project} already holds {existing} tasks; not importing again")
+            # A session whose selection grew since: the frames the project lacks are added, and
+            # the tasks it holds, with whatever was corrected in them, are not touched.
+            new = absent(json.loads(tasks.read_text()), client.frames(project))
+            if new:
+                result = client.import_tasks(project, new)
+                print(
+                    f"== project {project} already holds {existing} tasks; "
+                    f"added the {result.get('task_count')} frames it did not have"
+                )
+            else:
+                print(f"== project {project} already holds {existing} tasks; nothing to add")
         else:
             result = client.import_tasks(project, tasks)
             print(

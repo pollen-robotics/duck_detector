@@ -174,16 +174,16 @@ sudo robotctl detector update object
   all in `detectors.py` with the counts behind them. It boxes roughly four in five of the objects
   within a metre and about a third of its boxes are wrong (a slipper, a bag on a shelf, a second
   box round the same pen). Past a metre it finds little.
-- **Triage picks the wrong frames for this detector.** It keeps the sharpest, busiest frames:
-  shelves and furniture, and a robot standing still sends the same one twenty times. The frames
-  it drops are the blurred ones and the bare floor with a cap on it, which are the ones this
-  detector is for. Until triage knows better, keep every frame and skip in Label Studio what
-  cannot be labelled (a skipped frame is left out of the dataset; an empty one submitted is a
-  negative):
-
-  ```bash
-  uv run triage datasets/object/raw/<session> --want 500 --negatives 0   # before review
-  ```
+- **Review shows every frame of an object session**, where a duck's is triaged to fifty. Triage
+  keeps the sharpest, busiest frames: shelves and furniture, and a robot standing still sends the
+  same one twenty times. What it drops is the blurred frames and the bare floor with a cap on it,
+  which are the ones this detector is for. The counts are the profile's (`triage_want`,
+  `triage_negatives` in `detectors.py`). Skip in Label Studio what cannot be labelled: a skipped
+  frame is left out of the dataset, an empty one submitted is a negative.
+- **A review can be picked up again.** Running `review` on a session whose selection has grown
+  (one triaged to fifty before the above) pre-labels the frames that have no boxes yet and adds
+  them to the session's Label Studio project. The frames already there, corrected or not, are
+  not touched.
 - **`watch` follows the model's class**: an `object` model is scored against the object
   corrections with nothing more said; `--detector` overrides.
 
