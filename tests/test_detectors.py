@@ -12,12 +12,14 @@ import pytest
 from PIL import Image
 
 from duck_detector import (
+    agreement,
     autolabel,
     capture,
     dataset,
     detectors,
     hub,
     model,
+    prelabel,
     review,
     torchsetup,
     train,
@@ -255,7 +257,7 @@ def test_the_pre_labeller_is_asked_with_the_detectors_prompt(tmp_path, monkeypat
     for profile, name in ((DUCK, DUCK_SESSION), (OBJECT, OBJECT_SESSION)):
         raw = make_session(tmp_path, profile, name, frames=1)
         out = tmp_path / "out" / profile.name
-        autolabel.run(raw, out, detector=profile)
+        autolabel.run(raw, out, detector=profile, prelabeller="dino")
         assert json.loads((out / "labels.json").read_text())["prompt"] == profile.prompt
     # The duck's numbers are the ones it always had; the object's are its own.
     assert asked == [(DUCK.prompt, 0.30, 0.45), (OBJECT.prompt, 0.25, 0.10)]
@@ -610,6 +612,16 @@ def stub_pre_labeller(monkeypatch):
     monkeypatch.setattr(torchsetup, "prepare_cuda", lambda **k: "cpu")
     monkeypatch.setattr(autolabel, "load", lambda device: (None, None))
     monkeypatch.setattr(autolabel, "detect", detect)
+    # The object detector's own pre-labeller is two real models: replaced whole.
+    dino = prelabel.build
+
+    def build(name, detector, device, threshold=None):
+        if name == "dino":
+            return dino(name, detector, device, threshold)
+        look = lambda image: detect(None, None, image, device, threshold, "", 0)  # noqa: E731
+        return look, {"model": "stub", "threshold": 0.15}
+
+    monkeypatch.setattr(prelabel, "build", build)
     return seen
 
 
@@ -692,3 +704,98 @@ def test_a_task_that_lost_its_meta_is_still_known_by_its_image():
     assert review.where(task) == ("some_session", "frame_00007.jpg")
     assert review.where({"meta": {"session": "s", "frame": "f.jpg"}}) == ("s", "f.jpg")
     assert review.where({"data": {}}) == (None, None)
+
+
+# ── comparing pre-labellers ──────────────────────────────────────────────────
+
+
+def test_clicks_counts_what_a_person_would_do():
+    truth = [(0, 0, 10, 10), (20, 20, 30, 30), (50, 50, 60, 60)]
+    guesses = [
+        (0, 0, 10, 10),  # exactly the first: left alone
+        (20, 20, 30, 40),  # the second, twice as tall: IoU 0.5, left alone
+        (45, 50, 75, 60),  # the third, three times as wide: dragged into place
+        (80, 80, 90, 90),  # nothing there: deleted
+    ]
+    assert agreement.clicks(truth, guesses) == {
+        "accepted": 2,
+        "fixed": 1,
+        "added": 0,
+        "deleted": 1,
+    }
+    # Nothing drawn: everything is to add. Nothing real: everything is to delete.
+    assert agreement.clicks(truth, [])["added"] == 3
+    assert agreement.clicks([], guesses)["deleted"] == 4
+    # One good box is not spent on a neighbour it merely overlaps.
+    assert agreement.clicks([(0, 0, 10, 10), (4, 0, 14, 10)], [(4, 0, 14, 10)]) == {
+        "accepted": 1,
+        "fixed": 0,
+        "added": 1,
+        "deleted": 0,
+    }
+
+
+def test_each_detector_has_its_pre_labeller():
+    assert DUCK.prelabeller == "dino"
+    assert OBJECT.prelabeller == "agreed"
+    assert {DUCK.prelabeller, OBJECT.prelabeller} <= set(prelabel.NAMES)
+
+
+def test_agreed_keeps_the_proposals_the_other_model_also_has():
+    cap = ([100.0, 100.0, 140.0, 140.0], 0.4, "a bottle cap")
+    slipper = ([300.0, 300.0, 500.0, 420.0], 0.6, "a bottle cap")
+    seen_too = ([104.0, 98.0, 142.0, 138.0], 0.06, "object")
+    elsewhere = ([700.0, 50.0, 740.0, 90.0], 0.9, "object")
+    # The proposer's box and score are kept; the confirmer only has to be there.
+    assert prelabel.agree([cap, slipper], [seen_too, elsewhere]) == [cap]
+    assert prelabel.agree([cap, slipper], []) == []
+
+    image = Image.new("RGB", (1280, 720))
+    sofa = ([0.0, 0.0, 640.0, 360.0], 0.5, "a small object")
+    assert prelabel.small([cap, sofa], image, 0.10) == [cap]
+
+
+def test_agreed_is_confirmed_by_the_detectors_own_model_once_there_is_one(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    built = []
+    box = ([100.0, 100.0, 140.0, 140.0], 0.4, "x")
+
+    def model(kind):
+        def make(*args, **kwargs):
+            built.append((kind, args[-1] if kind != "trained" else args[1]))
+            return lambda image: [box]
+
+        return make
+
+    monkeypatch.setattr(prelabel, "owlv2", model("owlv2"))
+    monkeypatch.setattr(prelabel, "grounding_dino", model("dino-base"))
+    monkeypatch.setattr(prelabel, "trained", model("trained"))
+    image = Image.new("RGB", (1280, 720))
+
+    # No trained model: Grounding DINO base proposes, OWLv2 confirms.
+    monkeypatch.setattr(prelabel, "own_model", lambda detector: None)
+    look, what = prelabel.build("agreed", OBJECT, "cpu")
+    assert built == [("dino-base", prelabel.DINO_PROPOSES), ("owlv2", prelabel.OWL_CONFIRMS)]
+    assert look(image) == [box]
+    assert "grounding-dino-base" in what["model"]
+
+    # A trained one: OWLv2 proposes, the model confirms at next to nothing.
+    built.clear()
+    weights = tmp_path / "runs/detect/object/weights/best.pt"
+    monkeypatch.setattr(prelabel, "own_model", lambda detector: weights)
+    look, what = prelabel.build("agreed", OBJECT, "cpu")
+    assert built == [("owlv2", prelabel.OWL_PROPOSES), ("trained", prelabel.MODEL_CONFIRMS)]
+    assert str(weights) in what["model"]
+
+
+def test_the_detectors_own_model_is_found_where_it_was_trained(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        sys.modules, "ultralytics", types.SimpleNamespace(settings={"runs_dir": "x"})
+    )
+    assert prelabel.own_model(OBJECT) is None
+    weights = tmp_path / "runs/detect/object/weights/best.pt"
+    weights.parent.mkdir(parents=True)
+    weights.touch()
+    assert prelabel.own_model(OBJECT) == Path("runs/detect/object/weights/best.pt")
+    assert prelabel.own_model(DUCK) is None

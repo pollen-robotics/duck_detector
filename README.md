@@ -169,11 +169,19 @@ sudo robotctl detector update object
 - **A session knows its detector** (`"detector": "object"` in `session.json`; a duck's has no such
   field). `review`, `dataset build` and `dataset push` refuse a session that sits in the other
   detector's tree or is named without the right `--detector`, so a duck is never labelled `object`.
-- **The prompt has been looked at on one room only**: `"a bottle cap. a pen. a small object."`,
-  with a lower threshold (0.25) and a smaller largest box (10 % of the frame) than the duck's,
-  all in `detectors.py` with the counts behind them. It boxes roughly four in five of the objects
-  within a metre and about a third of its boxes are wrong (a slipper, a bag on a shelf, a second
-  box round the same pen). Past a metre it finds little.
+- **Its pre-labeller is `agreed`, not the duck's `dino`**: a box is drawn only where two models
+  both see something (`prelabel.py`, with the measurements). Once an object model has been
+  trained here (`runs/detect/object`), OWLv2 proposes and that model confirms; before, Grounding
+  DINO base proposes and OWLv2 confirms. Against the corrections of the first three sessions it
+  leaves about a quarter of the boxes to delete, add or fix that `dino` did (36 per 100 frames
+  against 232 in a room the model had never seen; 58 to 81 against 191 to 244 with no model at
+  all).
+  **It gets better as sessions accumulate, and retraining it is step 3 above**: after a
+  session is reviewed, `uv run dataset build --detector object` and `uv run train --detector
+  object` again, and the next `review` uses the new model. `--pre-labeller dino` on `review` or
+  `autolabel` asks for the old one. `scripts/prelabel_bench.py` scores any other candidate.
+- **The prompt** is `"a bottle cap. a pen. a small object."`, in `detectors.py`, with the box-size
+  cap (10 % of the frame). Both pre-labellers use it.
 - **Review shows every frame of an object session**, where a duck's is triaged to fifty. Triage
   keeps the sharpest, busiest frames: shelves and furniture, and a robot standing still sends the
   same one twenty times. What it drops is the blurred frames and the bare floor with a cap on it,

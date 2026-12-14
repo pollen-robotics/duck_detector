@@ -51,7 +51,7 @@ NMS_IOU = 0.5
 MAX_AREA = DUCK.max_area
 
 
-def load(device: str):
+def load(device: str, name: str = MODEL):
     """The detector, imported here rather than at the top of the file.
 
     `--help` and a dry run must work in a checkout that has only the capture dependencies, and the
@@ -64,8 +64,8 @@ def load(device: str):
     except ImportError as error:  # pragma: no cover - depends on how the venv was synced
         raise SystemExit(missing("transformers")) from error
 
-    processor = AutoProcessor.from_pretrained(MODEL)
-    model = AutoModelForZeroShotObjectDetection.from_pretrained(MODEL).to(device)
+    processor = AutoProcessor.from_pretrained(name)
+    model = AutoModelForZeroShotObjectDetection.from_pretrained(name).to(device)
     model.eval()
     return processor, model
 
@@ -188,6 +188,7 @@ def run(
     make_sheet: bool = False,
     detector: Profile = DUCK,
     missing_only: bool = False,
+    prelabeller: str | None = None,
 ) -> int:
     """Pre-label a session. Returns the number of boxes drawn.
 
@@ -200,8 +201,6 @@ def run(
     """
     from duck_detector.torchsetup import prepare_cuda
 
-    if threshold is None:
-        threshold = detector.threshold
     selected = selected_frames(session, use_all)
     if limit:
         selected = selected[:limit]
@@ -213,19 +212,19 @@ def run(
         kept = {record["frame"]: record for record in json.loads(labels_json.read_text())["frames"]}
     frames = [path for path in selected if path.name not in kept]
 
+    from duck_detector import prelabel
+
     device = prepare_cuda(mps=True)
-    print(f"{MODEL} on {device}: {len(frames)} frames, threshold {threshold}")
+    look, what = prelabel.build(prelabeller or detector.prelabeller, detector, device, threshold)
+    print(f"{what['model']} on {device}: {len(frames)} frames, threshold {what['threshold']}")
     if detector is not DUCK:
         print(f"prompt: {detector.prompt!r}")
-    processor, model = load(device)
 
     drawn: dict[str, dict] = {}
     boxes_total = 0
     for path in frames:
         image = Image.open(path).convert("RGB")
-        found = detect(
-            processor, model, image, device, threshold, detector.prompt, detector.max_area
-        )
+        found = look(image)
         boxes_total += len(found)
         (out / f"{path.stem}.txt").write_text(
             "".join(to_yolo(box, image.width, image.height) + "\n" for box, _, _ in found)
@@ -247,9 +246,9 @@ def run(
     labels_json.write_text(
         json.dumps(
             {
-                "model": MODEL,
+                "model": what["model"],
                 "prompt": detector.prompt,
-                "threshold": threshold,
+                "threshold": what["threshold"],
                 "frames": records,
             },
             indent=2,
@@ -279,6 +278,12 @@ def main() -> None:
     parser.add_argument(
         "--threshold", type=float, default=None, help="default the detector's own: 0.30 for duck"
     )
+    parser.add_argument(
+        "--pre-labeller",
+        choices=("dino", "agreed"),
+        default=None,
+        help="who draws the boxes (see prelabel.py); default the detector's own",
+    )
     parser.add_argument("--all", action="store_true", help="ignore triage.json and do every frame")
     parser.add_argument("--sheet", action="store_true", help="render a contact sheet to look at")
     parser.add_argument("--limit", type=int, default=0, help="stop after N frames (a quick look)")
@@ -294,6 +299,7 @@ def main() -> None:
         use_all=args.all,
         limit=args.limit,
         make_sheet=args.sheet,
+        prelabeller=args.pre_labeller,
     )
 
 

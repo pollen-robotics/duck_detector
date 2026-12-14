@@ -45,6 +45,39 @@ def yolo_to_xyxy(line: str) -> tuple[float, float, float, float]:
     return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
 
 
+# For comparing pre-labellers rather than auditing one: a box this close is one a person leaves
+# alone, and one overlapping the thing at all is dragged into place rather than deleted and redrawn.
+ACCEPT = 0.5
+FIX = 0.2
+
+
+def clicks(truth: list, guesses: list, accept: float = ACCEPT, fix: float = FIX) -> dict:
+    """What a person does to turn `guesses` into `truth`, both lists of `(x0, y0, x1, y1)`.
+
+    `accepted` boxes are left alone; each of the others is one action: a box `fixed` (it overlaps
+    the thing but not well), `added` (nothing was there) or `deleted` (nothing is there). Pairs are
+    taken best overlap first, so one good box is not spent on a neighbour it merely touches.
+    """
+    pairs = sorted(
+        ((iou(t, g), ti, gi) for ti, t in enumerate(truth) for gi, g in enumerate(guesses)),
+        reverse=True,
+    )
+    used_truth: set[int] = set()
+    used_guess: set[int] = set()
+    counts = {"accepted": 0, "fixed": 0, "added": 0, "deleted": 0}
+    for overlap, ti, gi in pairs:
+        if overlap < fix:
+            break
+        if ti in used_truth or gi in used_guess:
+            continue
+        used_truth.add(ti)
+        used_guess.add(gi)
+        counts["accepted" if overlap >= accept else "fixed"] += 1
+    counts["added"] = len(truth) - len(used_truth)
+    counts["deleted"] = len(guesses) - len(used_guess)
+    return counts
+
+
 def compare(session: Path, detector: Profile = DUCK) -> dict:
     from PIL import Image
 

@@ -89,7 +89,9 @@ def selected(triage_json: Path) -> set[str]:
     return {f["frame"] for f in json.loads(triage_json.read_text())["frames"] if f["select"]}
 
 
-def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> Path:
+def ensure_prepared(
+    session: Path, relabel: bool, detector: Profile = DUCK, prelabeller: str | None = None
+) -> Path:
     """Triage and pre-label the session if that has not happened, then write the tasks.
 
     Skipped where the outputs already exist, so re-running this on a session you are halfway
@@ -139,12 +141,12 @@ def ensure_prepared(session: Path, relabel: bool, detector: Profile = DUCK) -> P
         autolabel.run(
             session,
             labels,
-            threshold=detector.threshold,
             use_all=False,
             limit=0,
             make_sheet=True,
             detector=detector,
             missing_only=not relabel,
+            prelabeller=prelabeller,
         )
 
     return prepare(session, labels, detector)
@@ -493,9 +495,10 @@ def run(
     open_browser: bool,
     push: bool = False,
     detector: Profile = DUCK,
+    prelabeller: str | None = None,
 ) -> None:
     signal.signal(signal.SIGTERM, _interrupt)
-    tasks = ensure_prepared(session, relabel, detector)
+    tasks = ensure_prepared(session, relabel, detector, prelabeller)
     creds = credentials()
     port = free_port(port)
     server = start_label_studio(port, creds, detector)
@@ -592,6 +595,12 @@ def main() -> None:
     parser.add_argument("session", type=Path, nargs="?", help="a datasets/raw/<session> directory")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--relabel", action="store_true", help="run the pre-labeller again")
+    parser.add_argument(
+        "--pre-labeller",
+        choices=("dino", "agreed"),
+        default=None,
+        help="who draws the first boxes (see prelabel.py); default the detector's own",
+    )
     parser.add_argument("--no-open", action="store_true", help="do not open a browser")
     parser.add_argument(
         "--push", action="store_true", help="upload the corrections to the Hub after"
@@ -615,7 +624,15 @@ def main() -> None:
     if not args.session.is_dir():
         raise SystemExit(f"no such session: {args.session}")
     detectors.check_session(args.session, detector)
-    run(args.session, args.port, args.relabel, not args.no_open, args.push, detector)
+    run(
+        args.session,
+        args.port,
+        args.relabel,
+        not args.no_open,
+        args.push,
+        detector,
+        args.pre_labeller,
+    )
 
 
 if __name__ == "__main__":

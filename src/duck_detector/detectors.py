@@ -59,6 +59,9 @@ class Profile:
     # `negatives` of the rest, as `triage` ranks them. `None` is every frame.
     triage_want: int | None = 40
     triage_negatives: int = 10
+    # Who draws the first boxes: `dino` or `agreed`, both in `prelabel.py` with what each costs
+    # a person afterwards.
+    prelabeller: str = "dino"
 
     @property
     def raw(self) -> Path:
@@ -196,6 +199,8 @@ OBJECT = Profile(
     # dropped had two objects or more in it. What cannot be labelled is skipped in Label Studio.
     triage_want=None,
     triage_negatives=0,
+    # A quarter of the corrections `dino` leaves, measured on the first three sessions.
+    prelabeller="agreed",
 )
 
 PROFILES = {profile.name: profile for profile in (DUCK, OBJECT)}
