@@ -799,3 +799,8 @@ def test_the_detectors_own_model_is_found_where_it_was_trained(tmp_path, monkeyp
     weights.touch()
     assert prelabel.own_model(OBJECT) == Path("runs/detect/object/weights/best.pt")
     assert prelabel.own_model(DUCK) is None
+    # A model trained for pre-labelling alone comes before the one for robots.
+    assist = tmp_path / "runs/detect/object-assist/weights/best.pt"
+    assist.parent.mkdir(parents=True)
+    assist.touch()
+    assert prelabel.own_model(OBJECT) == Path("runs/detect/object-assist/weights/best.pt")

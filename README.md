@@ -178,7 +178,8 @@ sudo robotctl detector update object
   all).
   **It gets better as sessions accumulate, and retraining it is step 3 above**: after a
   session is reviewed, `uv run dataset build --detector object` and `uv run train --detector
-  object` again, and the next `review` uses the new model. `--pre-labeller dino` on `review` or
+  object` again, and the next `review` uses the new model. `--name object-assist` on that
+  `train` keeps the pre-labeller's model apart from the one for robots, and is used first. `--pre-labeller dino` on `review` or
   `autolabel` asks for the old one. `scripts/prelabel_bench.py` scores any other candidate.
 - **The prompt** is `"a bottle cap. a pen. a small object."`, in `detectors.py`, with the box-size
   cap (10 % of the frame). Both pre-labellers use it.

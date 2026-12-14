@@ -8,10 +8,11 @@ Two, picked per detector (`prelabeller` in `detectors.py`) or with `--pre-labell
   generously; the other only has to have a box in the same place, however unsure. Each alone
   invents plenty, but they invent different things, and a real object is where they agree.
 
-  - With a trained model of this detector on disk (`runs/detect/<run>`): OWLv2 proposes and that
-    model confirms. The model is the one being built, so **every session reviewed and trained on
-    makes the next session's pre-labels better**: `uv run dataset build` and `uv run train` again
-    is the whole of retraining it.
+  - With a trained model of this detector on disk: OWLv2 proposes and that model confirms.
+    **Every session reviewed and trained on makes the next session's pre-labels better.** The
+    model is `runs/detect/<run>-assist` if there is one, else the detector's own
+    `runs/detect/<run>`, so `uv run dataset build` and `uv run train` again is retraining enough;
+    `--name <run>-assist` on `train` keeps a model for this job apart from the one for robots.
   - Without one (the first session of a new detector): Grounding DINO base proposes and OWLv2
     confirms.
 
@@ -136,10 +137,12 @@ def trained(weights: Path, threshold: float, imgsz: int = 320, label: str = "mod
 
 
 def own_model(detector: Profile) -> Path | None:
-    """This detector's newest trained weights, if it has been trained here.
+    """The trained weights that confirm this detector's pre-labels, if there are any here.
 
-    `runs/detect/<run>` under the working directory, then under wherever ultralytics is set to
-    write runs: that is not always here (a git worktree trains into the main checkout's).
+    `runs/detect/<run>-assist` first: a model trained for this job alone, on every reviewed
+    session, where the detector's own run holds the newest back to be scored on. Then
+    `runs/detect/<run>`. Each under the working directory, then under wherever ultralytics is
+    set to write runs: that is not always here (a git worktree trains into the main checkout's).
     """
     roots = [Path("runs")]
     try:
@@ -148,10 +151,11 @@ def own_model(detector: Profile) -> Path | None:
         roots.append(Path(settings["runs_dir"]))
     except Exception:  # noqa: BLE001 - no ultralytics, no second place to look
         pass
-    for root in roots:
-        weights = root / "detect" / detector.run / "weights" / "best.pt"
-        if weights.exists():
-            return weights
+    for run in (f"{detector.run}-assist", detector.run):
+        for root in roots:
+            weights = root / "detect" / run / "weights" / "best.pt"
+            if weights.exists():
+                return weights
     return None
 
 
