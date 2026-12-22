@@ -21,6 +21,11 @@ the honest score: whole sessions the model never saw, at the confidence threshol
 
 The weights are the run's `best.onnx` when it exists, else `best.pt`: the ONNX is what gets
 quantised, so what is reviewed is one step closer to what ships. `--weights` overrides.
+
+**Which detector's sessions and corrections** (`detectors.py`) follows the model: its class name
+picks the profile, so `watch runs/detect/object --session` reads `datasets/object/` with nothing
+more said. `--detector` says it outright. A model whose class has no corrections of its own — the
+person model — still gets its sheet, and no score.
 """
 
 from __future__ import annotations
@@ -36,11 +41,13 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from duck_detector import robot
+from duck_detector import detectors, robot
 from duck_detector.capture import Receiver, streaming
+from duck_detector.detectors import DUCK, Profile
 
-PREDICTED = Path("datasets/predicted")
-REVIEWED = Path("datasets/reviewed")
+# The duck's, kept under their old names for whoever imports them.
+PREDICTED = DUCK.predicted
+REVIEWED = DUCK.reviewed
 VIEW_PORT = 8090
 IMGSZ = 320
 CONF = 0.25
@@ -258,7 +265,15 @@ async def live(args: argparse.Namespace, detector: Detector) -> None:
 # ── offline ──────────────────────────────────────────────────────────────────
 
 
-def held_out(run: Path) -> Path | None:
+def profile_for(label: str, named: str | None = None) -> Profile:
+    """The profile a model is watched under: the one named, else the one whose class the model
+    has, else the duck's — which is where a person model's sheet has always gone."""
+    if named:
+        return detectors.get(named)
+    return next((p for p in detectors.PROFILES.values() if p.label == label), DUCK)
+
+
+def held_out(run: Path, detector: Profile = DUCK) -> Path | None:
     """The session(s) the run's build held out for validation, if the run recorded them."""
     build = run / "build.json"
     if run.is_dir() and build.exists():
@@ -266,17 +281,19 @@ def held_out(run: Path) -> Path | None:
             s["session"] for s in json.loads(build.read_text())["sessions"] if s["split"] == "val"
         ]
         if val:
-            return Path("datasets/raw") / val[-1]
+            return detector.raw / val[-1]
     return None
 
 
-def score(session: Path, predictions: dict[str, list[tuple[Box, float]]]) -> dict[str, Any] | None:
+def score(
+    session: Path, predictions: dict[str, list[tuple[Box, float]]], detector: Profile = DUCK
+) -> dict[str, Any] | None:
     """Precision and recall against the corrections at IoU 0.5, or `None` without corrections."""
     from PIL import Image
 
     from duck_detector.agreement import iou, yolo_to_xyxy
 
-    reviewed = REVIEWED / session.name
+    reviewed = detector.reviewed / session.name
     if not reviewed.is_dir():
         return None
     hit = predicted = real = frames = 0
@@ -314,7 +331,9 @@ def score(session: Path, predictions: dict[str, list[tuple[Box, float]]]) -> dic
     }
 
 
-def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
+def offline(
+    session: Path, detector: Detector, *, columns: int = 6, profile: Profile = DUCK
+) -> Path:
     from PIL import Image
 
     from duck_detector.autolabel import sheet
@@ -324,7 +343,7 @@ def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
         raise SystemExit(f"no frames in {session}")
     # Only the frames somebody looked at, when there are corrections: the sheet then lines up with
     # the numbers, and a 120-frame session is a sheet nobody scrolls.
-    reviewed = REVIEWED / session.name
+    reviewed = profile.reviewed / session.name
     if reviewed.is_dir():
         looked_at = {p.stem for p in reviewed.glob("frame_*.txt")}
         frames = [f for f in frames if f.stem in looked_at] or frames
@@ -335,9 +354,11 @@ def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
         print(f"   {index + 1}/{len(frames)}", file=sys.stderr, end="\r")
     print(file=sys.stderr)
 
-    # A duck model's sheet keeps its old place; any other model's goes beside it, not over it.
-    suffix = "" if detector.label == "duck" else f"-{detector.label}"
-    out = PREDICTED / f"{session.name}{suffix}"
+    # A model of the profile's own class keeps the plain name; any other model's sheet (a person
+    # model over duck sessions) goes beside it, not over it.
+    own = detector.label == profile.label
+    suffix = "" if own else f"-{detector.label}"
+    out = profile.predicted / f"{session.name}{suffix}"
     out.mkdir(parents=True, exist_ok=True)
     rows = [(f, [(box, s, detector.label) for box, s in predictions[f.name]]) for f in frames]
     sheet(rows, out / "sheet.png", columns=columns)
@@ -360,16 +381,19 @@ def offline(session: Path, detector: Detector, *, columns: int = 6) -> Path:
     )
     total = sum(map(len, predictions.values()))
     print(f"== {len(frames)} frames, {total} boxes → {out / 'sheet.png'}")
-    # The corrections are duck boxes: scoring another class against them would read as a model
-    # that misses every duck and invents everything it finds.
-    numbers = score(session, predictions) if detector.label == "duck" else None
-    if detector.label != "duck":
-        print(f"   the corrections are of ducks, so a {detector.label} model gets no score")
+    # The corrections are boxes of the profile's class: scoring another class against them would
+    # read as a model that misses every one and invents everything it finds.
+    numbers = score(session, predictions, profile) if own else None
+    if not own:
+        print(
+            f"   the corrections are of {profile.label}s, so a {detector.label} model gets no score"
+        )
     elif numbers is None:
         print("   no corrections for this session, so no score — the sheet is the review")
     else:
         print(
-            f"   against the corrections: {numbers['hit']} of {numbers['real']} ducks found, "
+            f"   against the corrections: {numbers['hit']} of {numbers['real']} {profile.label}s "
+            f"found, "
             f"{numbers['false']} false box(es)  →  precision {numbers['precision']:.0%}, "
             f"recall {numbers['recall']:.0%}  (IoU ≥ {IOU_MATCH}, conf ≥ {detector.conf})"
         )
@@ -405,6 +429,13 @@ def main() -> None:
     parser.add_argument("--advertise", help="this laptop's address as the robot sees it")
     parser.add_argument("--view-port", type=int, default=VIEW_PORT, help="the page with the boxes")
     parser.add_argument("--no-open", action="store_true", help="do not open a browser")
+    parser.add_argument(
+        "--detector",
+        choices=sorted(detectors.PROFILES),
+        default=None,
+        help="whose sessions and corrections to use; default: the one with the model's class, "
+        f"else {detectors.DEFAULT}",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
     if args.verbose:
@@ -415,12 +446,13 @@ def main() -> None:
     detector = Detector(weights, conf=args.conf, imgsz=args.imgsz)
 
     if args.session is not None:
-        session = held_out(args.run) if str(args.session) == "-" else args.session
+        profile = profile_for(detector.label, args.detector)
+        session = held_out(args.run, profile) if str(args.session) == "-" else args.session
         if session is None:
             raise SystemExit("this run recorded no held-out session; name one with --session <dir>")
         if not session.is_dir():
             raise SystemExit(f"no such session: {session}")
-        offline(session, detector)
+        offline(session, detector, profile=profile)
         return
     try:
         asyncio.run(live(args, detector))

@@ -4,6 +4,8 @@ The detectors a Microduck runs on its NPU: one that finds other Microducks in it
 `duck`, trained here) and one that finds people (COCO's `person`, cut out of a pretrained model —
 [below](#a-person-detector-through-the-same-pipeline)). Both 320×320, INT8 RKNN, the same output
 layout, run by the same code in [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck).
+A third, `object` — small things on the floor the robot can pick up — is set up to be trained the
+same way and has no data yet ([below](#an-object-detector-through-the-same-pipeline)).
 
 | | |
 |---|---|
@@ -117,6 +119,88 @@ float model's people across the 1,181 frames in `datasets/raw`. The robot uses i
   A fine-tune with ducks as negatives would fix it at the source.
 - **The weights are Ultralytics' YOLO11, AGPL-3.0**, and the Hub card says so.
 
+## An object detector, through the same pipeline
+
+Small things lying on the floor that the robot can pick up with its beak: first a known few (an
+orange bottle cap, a pen), later anything small. One class, `object`. It feeds a grasp policy that
+wants the object's place on the floor to about 2 cm at 15–60 cm, so a tight box on a small thing
+seen from above matters more than finding one across the room.
+
+Every command is the duck's with `--detector object`, which picks the class, the pre-labeller's
+prompt, the folders and the repos (`src/duck_detector/detectors.py`). Its sessions live in
+`datasets/object/`, never among the duck's:
+
+```bash
+# 1. capture, from a production-equivalent robot (beta/DVT, the 85° camera); many short sessions
+uv run capture --detector object --host 192.168.10.124 --tag desk-cap-pen --seconds 120
+#    → datasets/object/raw/<session>; --push also sends it (the first push creates the dataset repo)
+
+# 2. correct the pre-labels; look at datasets/object/labelled/<session>/sheet.png first
+uv run review datasets/object/raw/<session> --detector object        # --push to send the labels
+
+# 3. one dataset from every reviewed object session, then train
+uv run dataset pull --detector object      # once the sessions are on the Hub
+uv run dataset build --detector object     # datasets/object/yolo, names: {0: object}
+uv run train --detector object --export    # runs/detect/object/weights/best.{pt,onnx}
+
+# 4. look before shipping; precision/recall against the object corrections
+uv run watch runs/detect/object --host 192.168.10.124
+uv run watch runs/detect/object --session
+
+# 5. quantise against object frames, then push under the object repo and its file names
+uv run --isolated --python 3.12 --with "rknn-toolkit2==2.3.2" --with pillow --with onnxruntime \
+    --with "setuptools<81" --with "onnx==1.16.1" scripts/to_rknn.py \
+    runs/detect/object/weights/best.onnx --detector object
+uv run model push runs/detect/object --detector object --tag v1
+
+# 6. on the robot
+sudo robotctl detector update object
+```
+
+- **Step 6 needs the robot to know a detector called `object`**: an entry of that name in
+  [pollen-robotics/microduck](https://github.com/pollen-robotics/microduck), as `person` has,
+  pointing at the repo `pollen-robotics/microduck-object-detector` and the files
+  `object_detect.{rknn,onnx}` (the robot derives the stem from the name). Not written yet, and not
+  this repo's to write: until it exists the model can be pushed but not installed. The robot also
+  has to be able to read the model repo; the person's was pushed `--public`.
+- **Neither Hub repo exists yet.** `pollen-robotics/microduck-object-detector-dataset` and
+  `pollen-robotics/microduck-object-detector` are defaults in code, created private by the first
+  `dataset push` / `model push` (`OBJECT_DATASET_REPO` and `OBJECT_MODEL_REPO` override them).
+- **A session knows its detector** (`"detector": "object"` in `session.json`; a duck's has no such
+  field). `review`, `dataset build` and `dataset push` refuse a session that sits in the other
+  detector's tree or is named without the right `--detector`, so a duck is never labelled `object`.
+- **Its pre-labeller is `agreed`, not the duck's `dino`**: a box is drawn only where two models
+  both see something (`prelabel.py`, with the measurements). Once an object model has been
+  trained here (`runs/detect/object`), OWLv2 proposes and that model confirms; before, Grounding
+  DINO base proposes and OWLv2 confirms. Against the corrections of the first three sessions it
+  leaves about a quarter of the boxes to delete, add or fix that `dino` did (36 per 100 frames
+  against 232 in a room the model had never seen; 58 to 81 against 191 to 244 with no model at
+  all).
+  **It gets better as sessions accumulate, and retraining it is step 3 above**: after a
+  session is reviewed, `uv run dataset build --detector object` and `uv run train --detector
+  object` again, and the next `review` uses the new model. `--name object-assist` on that
+  `train` keeps the pre-labeller's model apart from the one for robots, and is used first. `--pre-labeller dino` on `review` or
+  `autolabel` asks for the old one. `scripts/prelabel_bench.py` scores any other candidate.
+- **The prompt** is `"a bottle cap. a pen. a small object. a lego brick. a toy brick. a small
+  toy."`, in `detectors.py`, with the box-size cap (10 % of the frame). Both pre-labellers use
+  it. A kind of object the pre-labeller misses is usually a phrase missing here.
+- **A changed pre-labeller redraws what nobody has corrected**: when the prompt, the trained
+  model or the rule is not the one a session's boxes were drawn with, the next `review` of it
+  draws them again on the frames with no reviewed label and replaces those tasks in the Label
+  Studio project. A corrected frame is never touched.
+- **Review shows every frame of an object session**, where a duck's is triaged to fifty. Triage
+  keeps the sharpest, busiest frames: shelves and furniture, and a robot standing still sends the
+  same one twenty times. What it drops is the blurred frames and the bare floor with a cap on it,
+  which are the ones this detector is for. The counts are the profile's (`triage_want`,
+  `triage_negatives` in `detectors.py`). Skip in Label Studio what cannot be labelled: a skipped
+  frame is left out of the dataset, an empty one submitted is a negative.
+- **A review can be picked up again.** Running `review` on a session whose selection has grown
+  (one triaged to fifty before the above) pre-labels the frames that have no boxes yet and adds
+  them to the session's Label Studio project. The frames already there, corrected or not, are
+  not touched.
+- **`watch` follows the model's class**: an `object` model is scored against the object
+  corrections with nothing more said; `--detector` overrides.
+
 ## Hub commands
 
 ```bash
@@ -126,8 +210,9 @@ uv run model push runs/detect/<name> [--tag <tag>]
 uv run model pull [--revision <tag>]
 ```
 
-Both take `--repo` and `--stem` (the file names on the Hub, `<stem>.rknn` and `.onnx`) for a model
-other than the duck's; they default to the duck's repo and `duck_detect`. A run with its own
+All four take `--detector` (`duck` when omitted), which picks the repo and the file names. The
+`model` commands also take `--repo` and `--stem` (the file names on the Hub, `<stem>.rknn` and
+`.onnx`) for a model with no profile here, the person's; they default to the detector's. A run with its own
 `README.md` pushes that as the model card instead of the generated one.
 
 ## More

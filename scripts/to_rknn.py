@@ -25,6 +25,9 @@ held-out ducks its float model found. So a copy of the ONNX with one `Mul` on th
 ÷ 320, score × 1) is what gets quantised, and boxes and scores then share a 0..~1.4 range. The
 robot's decoder (`duck-detect`, `box_unit`) tells the two apart by the data and scales back; the
 `.onnx` pushed beside the `.rknn` stays in pixels, for ultralytics here and the CPU fallback there.
+
+`--detector object` calibrates and checks against that detector's own sessions (`datasets/object/`)
+instead of the duck's: quantisation ranges for a floor seen from above come from frames of one.
 """
 
 from __future__ import annotations
@@ -36,6 +39,11 @@ import tempfile
 from pathlib import Path
 
 from PIL import Image
+
+# The profiles, read straight from the source tree: this runs under its own interpreter, where the
+# package may not be installed, and `detectors.py` imports nothing outside the standard library.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from duck_detector import detectors  # noqa: E402
 
 # What `mediad` will hand the model, and what `dataset build`/`train` used: RGB, letterboxed into a
 # square, values 0..1. The mean/std below are how RKNN is told about that last part.
@@ -169,11 +177,13 @@ def iou(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     return overlap / union if union > 0 else 0.0
 
 
-def main() -> None:
+def arguments(argv: list[str] | None = None):
+    """The command line, and the detector it names: whose frames to calibrate against and whose
+    corrections to check with."""
     parser = argparse.ArgumentParser(description="Quantise a trained detector for the robot's NPU.")
     parser.add_argument("onnx", type=Path)
     parser.add_argument("--out", type=Path, default=None, help="default: alongside the onnx")
-    parser.add_argument("--raw", type=Path, default=Path("datasets/raw"))
+    parser.add_argument("--raw", type=Path, default=None, help="default: datasets/raw")
     parser.add_argument("--calibration", type=int, default=120, help="frames to quantise against")
     parser.add_argument(
         "--check",
@@ -181,8 +191,17 @@ def main() -> None:
         default=None,
         help="one frame with a duck in it; by default every boxed frame of the newest session",
     )
-    parser.add_argument("--reviewed", type=Path, default=Path("datasets/reviewed"))
-    args = parser.parse_args()
+    parser.add_argument("--reviewed", type=Path, default=None, help="default: datasets/reviewed")
+    detectors.add_argument(parser)
+    args = parser.parse_args(argv)
+    detector = detectors.get(args.detector)
+    args.raw = args.raw or detector.raw
+    args.reviewed = args.reviewed or detector.reviewed
+    return args, detector
+
+
+def main() -> None:
+    args, detector = arguments()
 
     if not args.onnx.exists():
         raise SystemExit(f"no {args.onnx} — `uv run train --export` writes it")
@@ -241,7 +260,7 @@ def main() -> None:
 
         where = frames_to_check[0].parent.name
         print(f"\ncheck on {len(frames_to_check)} boxed frames of {where}:")
-        print(f"  float onnx found {found} duck(s); int8 rknn kept {kept} of them")
+        print(f"  float onnx found {found} {detector.label}(s); int8 rknn kept {kept} of them")
         if int8_scores:
             print(f"  int8 scores {min(int8_scores):.2f}..{max(int8_scores):.2f}")
         if found and kept < 0.9 * found:

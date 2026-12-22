@@ -83,6 +83,10 @@ datasets/
   yolo/                             what `dataset build` assembles — scratch
 ```
 
+Another detector (`--detector object`, see `src/duck_detector/detectors.py`) has the same tree one
+level down, `datasets/object/raw/<session>/` and so on, mirrored in its own dataset repo; its
+`session.json` carries `"detector": "object"`, and a duck's carries no such field.
+
 None of it is in git. The three data directories are the tree of the dataset repo
 `pollen-robotics/microduck-duck-detector-dataset`: `uv run dataset push` sends what the Hub does not have
 (frames once, corrections every time they change) and `uv run dataset pull` brings it all down.

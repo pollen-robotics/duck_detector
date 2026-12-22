@@ -20,6 +20,9 @@ split: which rooms, which robots and which days are in a model is what `build.js
 
 Images are symlinked rather than copied: the frames stay the one copy in `datasets/raw/`, and a
 rebuild costs nothing.
+
+`--detector object` does all of the above for another detector (`detectors.py`): its sessions under
+`datasets/object/`, its dataset there in `yolo/`, its own repo on the Hub.
 """
 
 from __future__ import annotations
@@ -30,9 +33,13 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-DATASETS = Path("datasets")
-OUT = DATASETS / "yolo"
-CLASS = "duck"
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
+
+# The duck's, kept under their old names for whoever imports them.
+DATASETS = DUCK.root
+OUT = DUCK.yolo
+CLASS = DUCK.label
 
 
 @dataclass
@@ -77,8 +84,8 @@ def select(
     return chosen
 
 
-def session_tag(session: str) -> str | None:
-    record = DATASETS / "raw" / session / "session.json"
+def session_tag(session: str, detector: Profile = DUCK) -> str | None:
+    record = detector.raw / session / "session.json"
     if not record.exists():
         return None
     try:
@@ -87,14 +94,17 @@ def session_tag(session: str) -> str | None:
         return None
 
 
-def find(source: str) -> list[Labelled]:
+def find(source: str, detector: Profile = DUCK) -> list[Labelled]:
     """Sessions with labels, preferring corrected ones over the pre-labeller's."""
     found = []
     for kind in ("reviewed", "labelled") if source == "auto" else (source,):
-        for directory in sorted((DATASETS / kind).glob("*")):
+        for directory in sorted((detector.root / kind).glob("*")):
             if not directory.is_dir() or any(f.session == directory.name for f in found):
                 continue
-            raw = DATASETS / "raw" / directory.name
+            raw = detector.raw / directory.name
+            # Refused, not skipped: a session of another detector in this tree means something was
+            # moved or pulled wrong, and a dataset quietly built without it hides that.
+            detectors.check_session(raw, detector)
             pairs = []
             for label in sorted(directory.glob("frame_*.txt")):
                 image = raw / f"{label.stem}.jpg"
@@ -106,15 +116,16 @@ def find(source: str) -> list[Labelled]:
                         directory.name,
                         pairs,
                         reviewed=kind == "reviewed",
-                        tag=session_tag(directory.name),
+                        tag=session_tag(directory.name, detector),
                     )
                 )
     return found
 
 
-def build(sessions: list[Labelled], val: set[str], smoke: bool) -> dict:
-    if OUT.exists():
-        shutil.rmtree(OUT)
+def build(sessions: list[Labelled], val: set[str], smoke: bool, detector: Profile = DUCK) -> dict:
+    out = detector.yolo
+    if out.exists():
+        shutil.rmtree(out)
 
     counts = {"train": 0, "val": 0}
     for session in sessions:
@@ -126,7 +137,7 @@ def build(sessions: list[Labelled], val: set[str], smoke: bool) -> dict:
             else:
                 split = "val" if session.session in val else "train"
             for kind, source in (("images", image), ("labels", label)):
-                target = OUT / split / kind / f"{session.session}__{source.name}"
+                target = out / split / kind / f"{session.session}__{source.name}"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source.resolve())
             counts[split] += 1
@@ -137,13 +148,13 @@ def build(sessions: list[Labelled], val: set[str], smoke: bool) -> dict:
         if smoke
         else "# Split by session: whole sessions are held out, never frames.\n"
     )
-    (OUT).mkdir(parents=True, exist_ok=True)
-    (OUT / "data.yaml").write_text(
-        note + f"path: {OUT.resolve()}\n"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "data.yaml").write_text(
+        note + f"path: {out.resolve()}\n"
         "train: train/images\n"
         "val: val/images\n"
         "names:\n"
-        f"  0: {CLASS}\n"
+        f"  0: {detector.label}\n"
     )
     summary = {
         "train_frames": counts["train"],
@@ -161,7 +172,7 @@ def build(sessions: list[Labelled], val: set[str], smoke: bool) -> dict:
             for s in sessions
         ],
     }
-    (OUT / "build.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "build.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
 
@@ -186,26 +197,31 @@ def main() -> None:
     pull = sub.add_parser("pull", help="download sessions from the Hub; default all of them")
     pull.add_argument("sessions", nargs="*")
     for p in (push, pull):
-        p.add_argument("--repo", default=None, help="dataset repo; default from hub.py")
+        p.add_argument("--repo", default=None, help="dataset repo; default the detector's")
+    detectors.add_argument(parser, b, push, pull)
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
 
     if args.command in ("push", "pull"):
         from duck_detector import hub
 
-        repo = args.repo or hub.DATASET_REPO
         if args.command == "push":
             hub.push_sessions(
-                args.sessions or None, repo=repo, private=not args.public, force=args.force
+                args.sessions or None,
+                detector=detector,
+                repo=args.repo,
+                private=not args.public,
+                force=args.force,
             )
         else:
-            hub.pull_sessions(args.sessions or None, repo=repo)
+            hub.pull_sessions(args.sessions or None, detector=detector, repo=args.repo)
         return
 
-    sessions = find(args.source)
+    sessions = find(args.source, detector)
     if not sessions:
         raise SystemExit(
-            "no labelled sessions. `uv run dataset pull` fetches the ones on the Hub; "
-            "`uv run review datasets/raw/<session>` corrects a new one."
+            f"no labelled sessions. `uv run dataset pull{detector.flag}` fetches the ones on the "
+            f"Hub; `uv run review {detector.raw}/<session>{detector.flag}` corrects a new one."
         )
     sessions = select(sessions, names=args.sessions, tags=args.tag, exclude=args.exclude)
     if not sessions:
@@ -231,9 +247,9 @@ def main() -> None:
         if missing:
             raise SystemExit(f"no such session: {', '.join(sorted(missing))}")
 
-    summary = build(sessions, val, args.smoke)
+    summary = build(sessions, val, args.smoke, detector)
     print(json.dumps(summary, indent=2))
-    print(f"\n{OUT / 'data.yaml'}")
+    print(f"\n{detector.data_yaml}")
 
 
 if __name__ == "__main__":

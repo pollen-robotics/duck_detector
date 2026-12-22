@@ -17,7 +17,10 @@ import argparse
 import json
 from pathlib import Path
 
-DATASETS = Path("datasets")
+from duck_detector import detectors
+from duck_detector.detectors import DUCK, Profile
+
+DATASETS = DUCK.root
 
 # A box this close to the pre-label was accepted rather than redrawn. Deliberately strict: the
 # question is what a person had to *touch*, and a nudge is a touch.
@@ -42,11 +45,44 @@ def yolo_to_xyxy(line: str) -> tuple[float, float, float, float]:
     return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
 
 
-def compare(session: Path) -> dict:
+# For comparing pre-labellers rather than auditing one: a box this close is one a person leaves
+# alone, and one overlapping the thing at all is dragged into place rather than deleted and redrawn.
+ACCEPT = 0.5
+FIX = 0.2
+
+
+def clicks(truth: list, guesses: list, accept: float = ACCEPT, fix: float = FIX) -> dict:
+    """What a person does to turn `guesses` into `truth`, both lists of `(x0, y0, x1, y1)`.
+
+    `accepted` boxes are left alone; each of the others is one action: a box `fixed` (it overlaps
+    the thing but not well), `added` (nothing was there) or `deleted` (nothing is there). Pairs are
+    taken best overlap first, so one good box is not spent on a neighbour it merely touches.
+    """
+    pairs = sorted(
+        ((iou(t, g), ti, gi) for ti, t in enumerate(truth) for gi, g in enumerate(guesses)),
+        reverse=True,
+    )
+    used_truth: set[int] = set()
+    used_guess: set[int] = set()
+    counts = {"accepted": 0, "fixed": 0, "added": 0, "deleted": 0}
+    for overlap, ti, gi in pairs:
+        if overlap < fix:
+            break
+        if ti in used_truth or gi in used_guess:
+            continue
+        used_truth.add(ti)
+        used_guess.add(gi)
+        counts["accepted" if overlap >= accept else "fixed"] += 1
+    counts["added"] = len(truth) - len(used_truth)
+    counts["deleted"] = len(guesses) - len(used_guess)
+    return counts
+
+
+def compare(session: Path, detector: Profile = DUCK) -> dict:
     from PIL import Image
 
-    pre_path = DATASETS / "labelled" / session.name / "labels.json"
-    reviewed = DATASETS / "reviewed" / session.name
+    pre_path = detector.labelled / session.name / "labels.json"
+    reviewed = detector.reviewed / session.name
     if not pre_path.exists():
         raise SystemExit(f"no pre-labels at {pre_path}")
     if not reviewed.is_dir():
@@ -118,9 +154,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Compare the pre-labels with the corrections.")
     parser.add_argument("session", type=Path, help="a datasets/raw/<session> directory")
     parser.add_argument("--json", action="store_true", help="print the numbers and nothing else")
+    detectors.add_argument(parser)
     args = parser.parse_args()
+    detector = detectors.get(args.detector)
+    detectors.check_session(args.session, detector)
 
-    result = compare(args.session)
+    result = compare(args.session, detector)
     if args.json:
         print(json.dumps(result, indent=2))
         return
